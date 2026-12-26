@@ -61,6 +61,8 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # 让前端跨域下载 PDF/Word 时能读到中文文件名
+    expose_headers=["Content-Disposition"],
 )
 
 
