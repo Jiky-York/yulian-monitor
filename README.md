@@ -1,0 +1,217 @@
+# 宇澜智联
+
+宇澜智联是一套面向灾害事件的网络舆情监测、时空核验与分级响应系统。系统围绕公开网络内容采集、AI 过滤、事件归并、可信度评分、风险研判、预警处置和报告生成构建完整业务链路，为灾害信息核验和应急响应提供数据支撑。
+
+## 系统组成
+
+- 前端应用：基于 React、TypeScript、Vite 构建，提供仪表盘、事件中心、可信度分析、预警管理、报告管理和系统管理界面。
+- 后端服务：基于 FastAPI、SQLAlchemy Async 构建，负责接口服务、认证授权、业务调度、数据库读写和分析结果管理。
+- 数据采集：基于 DrissionPage 实现微博、抖音、小红书等平台的公开内容采集，核心代码位于 `backend/crawler/`。
+- AI 分析：通过 OpenAI 兼容接口完成内容过滤、摘要生成、风险研判、可信度辅助分析和报告生成。
+- 数据存储：业务数据统一写入 PostgreSQL，包含文章、事件、预警、报告、用户和系统配置等数据表。
+
+## 核心能力
+
+- 多平台灾害相关内容采集
+- 公开文本内容清洗、过滤和结构化入库
+- 文章到事件的自动归并与指标更新
+- 事件可信度评分、风险等级评估和响应建议生成
+- 预警规则、预警记录和处置状态管理
+- 日报、周报、月报、事件报告和专题报告生成
+- 面向管理端的用户、权限和系统配置维护
+
+## 技术栈
+
+| 层级 | 技术 |
+| --- | --- |
+| 前端 | React 18、TypeScript、Vite、Zustand、Recharts、Lucide React |
+| 后端 | FastAPI、Pydantic、SQLAlchemy Async、Uvicorn |
+| 数据库 | PostgreSQL、asyncpg、Alembic |
+| 爬虫 | DrissionPage、pandas、openpyxl |
+| AI 接入 | OpenAI 兼容 HTTP 接口 |
+| 时间口径 | 北京时间 UTC+8 / Asia/Shanghai |
+
+## 数据流程
+
+```text
+平台公开页面
+  -> backend/crawler/                 多平台采集与解析
+  -> backend/services/ai_filter_service.py
+  -> backend/services/crawler_service.py
+  -> articles                         文章入库
+  -> backend/services/auto_event_service.py
+  -> events / warnings / reports      事件、预警和报告数据
+  -> frontend                         可视化展示和业务操作
+```
+
+Web 后端模式下，爬虫采集结果由服务层统一写入 PostgreSQL，系统以 PostgreSQL 作为业务数据源。
+
+## 目录结构
+
+```text
+挑战杯/
+├─ backend/
+│  ├─ auth/                 认证授权与权限依赖
+│  ├─ crawler/              多平台爬虫核心逻辑
+│  ├─ models/               数据模型
+│  ├─ routers/              API 路由
+│  ├─ services/             业务服务
+│  ├─ utils/                公共工具与 AI 客户端
+│  ├─ .env.example          后端环境变量模板
+│  ├─ config.py             配置读取
+│  ├─ database.py           数据库连接与初始化
+│  ├─ main.py               FastAPI 入口
+│  └─ requirements.txt      后端依赖
+├─ frontend/
+│  ├─ src/api/              API 客户端
+│  ├─ src/components/       通用组件
+│  ├─ src/pages/            页面模块
+│  ├─ src/store/            状态管理
+│  └─ src/utils/            前端工具
+├─ .gitignore
+└─ README.md
+```
+
+## 环境变量
+
+后端配置模板为 `backend/.env.example`，运行配置文件为 `backend/.env`。
+
+初始化配置：
+
+```powershell
+cd backend
+Copy-Item .env.example .env
+```
+
+随后根据实际环境修改 `backend/.env`：
+
+| 变量 | 说明 |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL 异步连接地址 |
+| `JWT_SECRET` | JWT 签名密钥 |
+| `JWT_ALGORITHM` | JWT 签名算法，默认 `HS256` |
+| `JWT_EXPIRE_MINUTES` | 登录令牌有效时间 |
+| `AI_BASE_URL` | OpenAI 兼容接口地址 |
+| `AI_API_KEY` | AI 接口密钥 |
+| `AI_MODEL` | 主分析模型 |
+| `AI_BACKUP_MODELS` | 备用模型 JSON 数组 |
+| `LOG_LEVEL` | 后端日志级别 |
+| `CORS_ORIGINS` | 前端允许访问的地址，多个地址用英文逗号分隔 |
+| `ADMIN_USERNAME` | 初始管理员用户名 |
+| `ADMIN_EMAIL` | 初始管理员邮箱 |
+| `ADMIN_PASSWORD` | 初始管理员密码 |
+| `CRAWLER_FAST_MODE` | 爬虫快速模式开关 |
+| `CRAWLER_SLEEP_SCALE` | 爬虫等待时间缩放系数 |
+
+### 采集与监控相关配置（本轮新增）
+
+| 变量 | 说明 |
+| --- | --- |
+| `CRAWLER_ENGINE` | 采集引擎，`http` 为默认的纯网页请求采集（不需要浏览器），`browser` 为浏览器采集 |
+| `CRAWLER_BROWSER_FALLBACK` | 网页请求取不到数据时是否回退到浏览器采集，默认关闭；开启需本机装有 Chrome/Chromium |
+| `CRAWLER_HTTP_TIMEOUT` | 单次公开接口请求的超时秒数，默认 `12` |
+| `CRAWLER_HTTP_SOURCES` | 自定义各平台公开接口地址的 JSON 对象，例如热榜地址与搜索地址，默认 `{}` |
+| `CRAWLER_FIXTURE_PATH` | 本地离线演示样本文件路径；留空表示请求真实公开接口 |
+| `OFFICIAL_SOURCES` | 气象、地震、公众号等补充数据源的 JSON 数组，默认 `[]` |
+| `MONITOR_ENABLED` | 是否开启热点流量监控，默认开启 |
+| `MONITOR_INTERVAL_MINUTES` | 每隔多少分钟查看一次热榜，默认 `5` |
+| `MONITOR_HOT_THRESHOLD` | 热榜流量指数的触发门槛，默认 `10000` |
+| `MONITOR_MAX_TRIGGERS` | 一轮巡检最多自动发起几次定向采集，默认 `3` |
+| `MONITOR_COOLDOWN_MINUTES` | 同一话题触发后的冷却分钟数，默认 `30`，避免短时间内反复采集 |
+| `MONITOR_KEYWORDS` | 灾害关键词列表，用英文逗号分隔，例如「地震,暴雨,洪水」 |
+
+工作方式：系统按设定间隔读取各平台公开热榜，把点赞、转发等公开互动数据折算成一个流量指数；当某个话题的流量指数超过设定门槛、且标题里出现了灾害关键词时，系统就以这个话题为关键词自动发起一次定向采集，把相关内容带回入库并参与事件归并。单轮触发次数和同一话题的冷却时间都有上限，避免重复采集。整个过程默认只发网页请求、不打开浏览器，只有显式开启浏览器回退时才会启用浏览器。
+
+## 启动方式
+
+安装后端依赖：
+
+```powershell
+cd backend
+python -m pip install -r requirements.txt
+```
+
+启动后端服务：
+
+```powershell
+cd backend
+python -m uvicorn main:app --reload --host 0.0.0.0 --port 8000
+```
+
+安装并启动前端：
+
+```powershell
+cd frontend
+pnpm install
+pnpm dev
+```
+
+前端默认地址为 `http://localhost:5173`，后端默认地址为 `http://localhost:8000`。
+
+## 爬虫运行说明
+
+爬虫模块访问真实平台公开页面。涉及登录或验证码时，需要在本地浏览器窗口中完成人机验证。
+
+相关代码模块：
+
+- `backend/crawler/`：平台访问、页面解析、内容抽取和采集控制逻辑
+- `backend/services/crawler_service.py`：采集结果入库、任务状态和事件生成衔接
+- `backend/services/ai_filter_service.py`：灾害相关性过滤
+- `backend/models/`、`backend/database.py`：业务数据结构和数据库连接逻辑
+
+## 主要接口
+
+| 模块 | 接口 |
+| --- | --- |
+| 认证 | `POST /api/auth/login`、`POST /api/auth/register`、`POST /api/auth/refresh` |
+| 管理 | `GET /api/admin/users`、`PATCH /api/admin/users/{id}`、`DELETE /api/admin/users/{id}`、`GET /api/admin/stats` |
+| 文章 | `GET /api/articles/`、`GET /api/articles/{id}` |
+| 分析 | `GET /api/analysis/sentiment`、`GET /api/analysis/trend`、`GET /api/analysis/hotspots`、`GET /api/analysis/platform-comparison`、`GET /api/analysis/geo` |
+| 爬虫 | `POST /api/crawler/trigger`、`GET /api/crawler/status`、`GET /api/crawler/jobs`、`GET /api/crawler/jobs/statistics` |
+| 监控 | `GET /api/monitor/status`、`GET /api/monitor/topics`、`POST /api/monitor/check`、`POST /api/monitor/start`、`POST /api/monitor/stop`、`PATCH /api/monitor/config` |
+| 事件 | `GET /api/events`、`GET /api/events/statistics`、`GET /api/events/{id}`、`GET /api/events/{id}/articles`、`GET /api/events/{id}/timeline` |
+| 研判 | `POST /api/events/{id}/assess`、`POST /api/events/{id}/response-plan` |
+| 预警 | `GET /api/warnings/statistics`、`GET /api/warnings/records`、`GET /api/warnings/rules` |
+| 报告 | `POST /api/reports/generate`、`GET /api/reports/{id}/export` |
+
+## 验证命令
+
+后端语法检查：
+
+```powershell
+cd backend
+python -m py_compile main.py
+```
+
+前端类型检查与构建：
+
+```powershell
+cd frontend
+pnpm exec tsc -b
+pnpm build
+```
+
+## 本轮新增功能
+
+- **全局态势地图页**：侧边栏「系统首页」之后的「全局态势」入口对应 `/map` 页面，用简化的中国行政区划边界数据在浏览器里直接绘制矢量地图，不依赖地图服务。页面同时给出地理标注事件数、覆盖省级区域数、高风险事件数三项指标和按热度排序的事件清单，点击地图圆点或清单条目可定位事件，再跳转到事件详情；数据来自 `GET /api/analysis/geo`，每 30 秒自动刷新，请求失败时降级为空态并给出提示，不会白屏。
+- **系统首页地图卡片**：首页新增「全局态势地图」卡片，与地图页复用同一套绘制逻辑和数据接口，点击圆点跳转事件详情，点击「查看大图 →」进入 `/map`。
+- **系统首页热点监控卡片**：新增「热点监控」状态卡片，读取 `GET /api/monitor/status` 展示启用状态、巡检间隔、触发阈值、最近巡检时间以及命中与触发次数。接口不可用时只显示「监控状态暂不可用」，不影响首页其他内容。
+
+地图绘制方式：内置的 `frontend/src/assets/china.geo.json` 保存了坐标精度精简到四位小数的省级边界，组件把经纬度用简易墨卡托投影换算为 SVG 坐标后绘制省份轮廓；事件散点按风险等级着色、按热度调整半径，并配有省份命中高亮、经纬网、南海诸岛缩略图和图例。
+
+## 术语小词典
+
+- **多源异构数据**：从微博、抖音、小红书等不同平台采来的内容，格式和字段各不相同。系统先把它们清洗成统一结构，才能放在一起统计和比较。
+- **跨模态**：同时理解文字、图片、视频等不同形式的信息。本项目目前主要以公开文本内容为分析对象，为后续接入图片等形态预留了扩展思路。
+- **四维 / 六维可信度**：给一条信息的可信程度打分时，从若干角度分别评估再汇总，例如来源可靠性、内容一致性、传播情况和时间合理性等。维度越多，评分越不容易被单一因素带偏。
+- **时空核验**：对照事件发生的地点和时间，检查多篇报道说的是不是同一件事、位置与时间是否对得上。它是判断信息真伪、避免重复计数的关键步骤。
+- **地理叙事**：把零散的报道按地点串成一条有上下文的事件线，说明「哪里发生了什么、后来扩散到哪」。地图页就是把这种叙事落到具体的空间分布上。
+- **L1-L3 分级响应**：系统内部按事件紧急程度划分的三档处置力度，从常规关注到重点跟进逐级加强。分级的作用是让处置资源优先投向更紧急的事件。
+- **I-IV 级应急响应**：通行的突发事件应急响应级别，用罗马数字表示，一级最高、四级最低。系统给出响应建议时会参考这套级别，便于与实际应急流程对接。
+- **指挥沙盘**：把事件、风险、趋势和地理分布集中呈现在一张可交互的界面上，供决策者快速掌握全局。本项目以二维地图加指标、清单的方式呈现，也可理解为「二维指挥沙盘」。
+- **阈值触发**：事先设定一个数值门槛，指标超过门槛就自动执行预定动作。例如热度或风险分达到阈值时自动生成预警、启动巡检，避免全靠人工盯屏。
+- **AI 幻觉 / 降级**：模型有时会生成看似合理却与事实不符的内容，这被称为「幻觉」；当模型接口不可用或结果不可靠时，系统退回到规则计算或缓存结果，就叫做「降级」。降级保证主要功能在外部服务异常时仍能运行。
+- **CORS（跨域资源共享）**：浏览器的一种安全规则，默认不允许网页随意读取另一个域名的接口数据。后端通过配置允许的前端地址来放行正常访问，配置变量为 `CORS_ORIGINS`。
+- **JWT（登录令牌）**：登录后由服务端签发的一串带签名的字符串，前端之后每次请求都带上它来表明身份。它有有效期，过期后需要重新登录或刷新。
+- **geo / 经纬度投影**：`geo` 这里指带地理坐标的数据接口，返回事件所在的经度和纬度；由于地球表面是球面，需要按一定规则把经纬度换算成平面上的横纵坐标，这个换算就是投影。地图组件用简易墨卡托投影把坐标画到 SVG 画布上。
+- **热榜流量指数**：把点赞、评论、转发、上榜位置等公开互动数据折算成一个综合数值，用来衡量话题的受关注程度。数值越高，说明传播热度越大，地图上对应的圆点也越大。
