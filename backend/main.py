@@ -37,6 +37,17 @@ async def lifespan(app: FastAPI):
         start_monitor()
     except Exception as exc:
         logging.getLogger(__name__).warning("热点监控启动失败（不影响 API 服务）: %s", exc)
+    # 常规巡检关键词：服务启动时按配置发起一轮并发批量采集，留空则只按热榜阈值触发
+    try:
+        from services.crawler_service import trigger_batch
+        keywords = settings.crawler_batch_keywords_list[:8]
+        if keywords:
+            submitted = trigger_batch(keywords, "all", 20, settings)
+            logging.getLogger(__name__).info(
+                "常规巡检关键词已投递 %d 个并发采集任务（%d 个关键词 × 平台展开）",
+                len(submitted), len(keywords))
+    except Exception as exc:
+        logging.getLogger(__name__).warning("常规巡检关键词投递失败（不影响 API 服务）: %s", exc)
     yield
     try:
         from services.scheduler_service import stop_scheduler
