@@ -36,6 +36,14 @@ class Settings(BaseSettings):
     crawler_http_sources: str = Field("{}", env="CRAWLER_HTTP_SOURCES")
     # 离线演示/联调用的本地样本文件（留空表示只请求真实公开接口）
     crawler_fixture_path: str = Field("", env="CRAWLER_FIXTURE_PATH")
+    # 并发任务池：同时运行的采集任务上限，取代原来的单任务互斥
+    crawler_max_workers: int = Field(4, env="CRAWLER_MAX_WORKERS")
+    # 每个平台搜索时最多翻几页，交给 HttpCrawler 的可选构造参数
+    crawler_pages: int = Field(3, env="CRAWLER_PAGES")
+    # 单轮热榜最多解析多少条话题
+    crawler_hot_limit: int = Field(200, env="CRAWLER_HOT_LIMIT")
+    # 常规巡检关键词（逗号分隔）；留空表示只按热榜阈值触发
+    crawler_batch_keywords: str = Field("", env="CRAWLER_BATCH_KEYWORDS")
     # 官方结构化数据源与公众号等补充数据源（JSON 数组）
     official_sources: str = Field("[]", env="OFFICIAL_SOURCES")
     # 热点流量阈值监控：超过阈值且命中灾害关键词时自动发起一次定向采集
@@ -52,6 +60,10 @@ class Settings(BaseSettings):
     @property
     def monitor_keywords_list(self) -> list[str]:
         return [k.strip() for k in self.monitor_keywords.split(",") if k.strip()]
+
+    @property
+    def crawler_batch_keywords_list(self) -> list[str]:
+        return [k.strip() for k in (self.crawler_batch_keywords or "").split(",") if k.strip()]
 
     @property
     def http_sources_map(self) -> dict:

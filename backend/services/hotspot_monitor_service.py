@@ -49,8 +49,17 @@ def _load_settings() -> None:
     _state["keywords"] = cfg.monitor_keywords_list
 
 
+def _pool_snapshot() -> Dict[str, Any]:
+    """读取采集任务池状态；服务尚未就绪时返回空字典，不影响旧字段。"""
+    try:
+        from services.crawler_service import get_pool_status
+        return get_pool_status() or {}
+    except Exception:
+        return {}
+
+
 def get_status() -> Dict[str, Any]:
-    """给前端仪表盘用的状态快照。"""
+    """给前端仪表盘用的状态快照（保留所有旧字段，额外附带 pool）。"""
     return {
         "enabled": _state["enabled"],
         "running": _state["running"],
@@ -65,6 +74,7 @@ def get_status() -> Dict[str, Any]:
         "hits": list(_state["hits"])[:20],
         "triggers": list(_state["triggers"])[-20:],
         "source_errors": list(_state["source_errors"])[:10],
+        "pool": _pool_snapshot(),
     }
 
 
@@ -108,6 +118,47 @@ def _collect_topics() -> tuple:
         crawler.close()
 
 
+def _dispatch_hits(hits: List[Dict[str, Any]]) -> List[tuple]:
+    """把一批命中热点一次投递到采集任务池，返回 [(hit, task_id), ...]。
+
+    按平台分组调用 trigger_batch，避免把单个热点再展开成多个平台任务；
+    旧版采集服务没有批量接口时退回逐个 trigger_crawl。
+    """
+    try:
+        from services.crawler_service import trigger_batch
+    except ImportError:
+        trigger_batch = None
+
+    if trigger_batch is not None:
+        cfg = get_settings()
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for hit in hits:
+            groups.setdefault(str(hit.get("platform") or "all"), []).append(hit)
+        dispatched: List[tuple] = []
+        for name, group in groups.items():
+            try:
+                ids = trigger_batch([str(h.get("keyword") or "") for h in group], name, 20, cfg)
+            except Exception as exc:
+                logger.warning("[HotspotMonitor] 批量投递失败 (%s): %s", name, exc)
+                continue
+            # trigger_batch 按输入顺序提交，池满时返回前缀 id 列表
+            for hit, task_id in zip(group, ids):
+                dispatched.append((hit, task_id))
+        return dispatched
+
+    from services.crawler_service import trigger_crawl
+    dispatched = []
+    for hit in hits:
+        try:
+            started = trigger_crawl(hit["keyword"], hit["platform"], 20, get_settings())
+        except Exception as exc:
+            logger.warning("[HotspotMonitor] 触发采集失败: %s", exc)
+            continue
+        if started:
+            dispatched.append((hit, ""))
+    return dispatched
+
+
 def check_once(force: bool = False) -> Dict[str, Any]:
     """执行一轮检查；force=True 时忽略 enabled 状态（供手工触发接口使用）。"""
     if not _lock.acquire(blocking=False):
@@ -142,33 +193,44 @@ def check_once(force: bool = False) -> Dict[str, Any]:
 
         triggered: List[Dict[str, Any]] = []
         candidates = [h for h in hits if h["over_threshold"] and h["disaster"]]
-        from services.crawler_service import get_status as crawler_status, trigger_crawl
-        for hit in candidates[:int(_state["max_triggers"])]:
+        # 按任务池剩余容量决定本轮可投递数量；不再因为「已有一个任务在跑」而整体中止
+        pool = _pool_snapshot()
+        capacity = max(0, int(pool.get("max_workers") or 0) - int(pool.get("active") or 0)) if pool \
+            else int(_state["max_triggers"])
+        limit = max(0, min(int(_state["max_triggers"]), capacity))
+        selected: List[Dict[str, Any]] = []
+        seen = set()
+        for hit in candidates:
+            if len(selected) >= limit:
+                break
             key = f"{hit['platform']}:{hit['keyword']}"
+            if key in seen:
+                continue
             elapsed = time.time() - _last_trigger.get(key, 0)
             if elapsed < _state["cooldown_minutes"] * 60:
                 continue
-            if crawler_status().get("running"):
-                logger.info("[HotspotMonitor] 已有采集任务运行中，跳过触发")
-                break
-            try:
-                started = trigger_crawl(hit["keyword"], hit["platform"], 20, get_settings())
-            except Exception as exc:
-                logger.warning("[HotspotMonitor] 触发采集失败: %s", exc)
-                continue
-            if not started:
-                continue
+            seen.add(key)
+            selected.append(hit)
+        try:
+            dispatched = _dispatch_hits(selected)
+        except Exception as exc:
+            logger.warning("[HotspotMonitor] 批量投递异常: %s", exc)
+            dispatched = []
+        for hit, task_id in dispatched:
+            key = f"{hit['platform']}:{hit['keyword']}"
             _last_trigger[key] = time.time()
             record = {
                 "keyword": hit["keyword"], "platform": hit["platform"],
                 "traffic_index": hit["traffic_index"], "threshold": _state["threshold"],
                 "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "task_id": task_id,
             }
             triggered.append(record)
             _state["triggers"].append(record)
             _state["triggers"] = _state["triggers"][-50:]
-            logger.info("[HotspotMonitor] 流量指数 %.1f >= %.1f，自动采集: %s (%s)",
-                        hit["traffic_index"], _state["threshold"], hit["keyword"], hit["platform"])
+            logger.info("[HotspotMonitor] 流量指数 %.1f >= %.1f，自动采集: %s (%s), task=%s",
+                        hit["traffic_index"], _state["threshold"], hit["keyword"],
+                        hit["platform"], task_id)
         return {
             "skipped": False, "checked_at": _state["last_check"],
             "topics": len(hits), "threshold": _state["threshold"],

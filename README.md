@@ -110,7 +110,7 @@ Copy-Item .env.example .env
 | `CRAWLER_ENGINE` | 采集引擎，`http` 为默认的纯网页请求采集（不需要浏览器），`browser` 为浏览器采集 |
 | `CRAWLER_BROWSER_FALLBACK` | 网页请求取不到数据时是否回退到浏览器采集，默认关闭；开启需本机装有 Chrome/Chromium |
 | `CRAWLER_HTTP_TIMEOUT` | 单次公开接口请求的超时秒数，默认 `12` |
-| `CRAWLER_HTTP_SOURCES` | 自定义各平台公开接口地址的 JSON 对象，例如热榜地址与搜索地址，默认 `{}` |
+| `CRAWLER_HTTP_SOURCES` | 自定义各平台公开接口地址的 JSON 对象；`hot`/`search` 可填单个地址或候选地址数组，另可填 `rss` 订阅地址，默认 `{}` |
 | `CRAWLER_FIXTURE_PATH` | 本地离线演示样本文件路径；留空表示请求真实公开接口 |
 | `OFFICIAL_SOURCES` | 气象、地震、公众号等补充数据源的 JSON 数组，默认 `[]` |
 | `MONITOR_ENABLED` | 是否开启热点流量监控，默认开启 |
@@ -119,6 +119,10 @@ Copy-Item .env.example .env
 | `MONITOR_MAX_TRIGGERS` | 一轮巡检最多自动发起几次定向采集，默认 `3` |
 | `MONITOR_COOLDOWN_MINUTES` | 同一话题触发后的冷却分钟数，默认 `30`，避免短时间内反复采集 |
 | `MONITOR_KEYWORDS` | 灾害关键词列表，用英文逗号分隔，例如「地震,暴雨,洪水」 |
+| `CRAWLER_MAX_WORKERS` | 同时运行的采集任务数，默认 `4`；并发任务池取代了原来的单任务互斥 |
+| `CRAWLER_PAGES` | 每个平台搜索时最多翻几页，默认 `3` |
+| `CRAWLER_HOT_LIMIT` | 单轮热榜最多解析多少条话题，默认 `200` |
+| `CRAWLER_BATCH_KEYWORDS` | 常规巡检关键词，用英文逗号分隔；留空表示只按热榜阈值触发 |
 
 工作方式：系统按设定间隔读取各平台公开热榜，把点赞、转发等公开互动数据折算成一个流量指数；当某个话题的流量指数超过设定门槛、且标题里出现了灾害关键词时，系统就以这个话题为关键词自动发起一次定向采集，把相关内容带回入库并参与事件归并。单轮触发次数和同一话题的冷却时间都有上限，避免重复采集。整个过程默认只发网页请求、不打开浏览器，只有显式开启浏览器回退时才会启用浏览器。
 
@@ -167,7 +171,7 @@ pnpm dev
 | 管理 | `GET /api/admin/users`、`PATCH /api/admin/users/{id}`、`DELETE /api/admin/users/{id}`、`GET /api/admin/stats` |
 | 文章 | `GET /api/articles/`、`GET /api/articles/{id}` |
 | 分析 | `GET /api/analysis/sentiment`、`GET /api/analysis/trend`、`GET /api/analysis/hotspots`、`GET /api/analysis/platform-comparison`、`GET /api/analysis/geo` |
-| 爬虫 | `POST /api/crawler/trigger`、`GET /api/crawler/status`、`GET /api/crawler/jobs`、`GET /api/crawler/jobs/statistics` |
+| 爬虫 | `POST /api/crawler/trigger`、`POST /api/crawler/batch`、`GET /api/crawler/pool`、`GET /api/crawler/metrics`、`GET /api/crawler/status`、`GET /api/crawler/jobs`、`GET /api/crawler/jobs/statistics` |
 | 监控 | `GET /api/monitor/status`、`GET /api/monitor/topics`、`POST /api/monitor/check`、`POST /api/monitor/start`、`POST /api/monitor/stop`、`PATCH /api/monitor/config` |
 | 事件 | `GET /api/events`、`GET /api/events/statistics`、`GET /api/events/{id}`、`GET /api/events/{id}/articles`、`GET /api/events/{id}/timeline` |
 | 研判 | `POST /api/events/{id}/assess`、`POST /api/events/{id}/response-plan` |
@@ -199,6 +203,24 @@ pnpm build
 
 地图绘制方式：内置的 `frontend/src/assets/china.geo.json` 保存了坐标精度精简到四位小数的省级边界，组件把经纬度用简易墨卡托投影换算为 SVG 坐标后绘制省份轮廓；事件散点按风险等级着色、按热度调整半径，并配有省份命中高亮、经纬网、南海诸岛缩略图和图例。
 
+## 采集量级与吞吐优化
+
+**为什么数据量会小**：采集链条上有五道「阀门」，任何一道收窄都会让最终入库条数变小。
+
+1. 数据源可用性：平台热榜/搜索接口可能因反爬返回 403、空内容或网页 HTML，此时拿不到话题，阈值监控就不会触发。
+2. 触发侧：巡检间隔、单轮触发上限、同一话题冷却时间，以及任务池是否已满，都会限制发起采集的次数。
+3. 请求侧：每个平台过去只请求一次，没有翻页，也没有第二个候选地址；解析时还有嵌套层数与条数截断。
+4. 入库侧：同一平台、正文、关键词、发布时间都相同的文章会去重，重复采集不会增加数据量；过滤规则还会把噪声标记出来。
+5. 平台侧：部分搜索接口要求登录态或请求签名，纯 HTTP 匿名访问天然拿不到完整结果。
+
+**本轮补齐的能力**：并发任务池（`CRAWLER_MAX_WORKERS`，多个关键词同时采集、各自记录任务历史）、批量关键词接口 `POST /api/crawler/batch`、搜索翻页与游标、HTML 页面内嵌 JSON/卡片文本兜底解析、公开 RSS/Atom 源、每平台多候选端点自动切换、榜单与搜索截断上限可配；阈值巡检可一次投递多个命中话题，不再因为「已有一个任务在跑」而中止。
+
+**可观测，不造假**：`GET /api/crawler/metrics` 返回近 60 分钟的真实指标——请求数、成功率、平均耗时、解析条数、入库条数、去重丢弃数、各数据源最近错误、近期任务与任务池状态，以及近 10 分钟按分钟聚合的吞吐。首页「数据源健康度」只展示这些真实数字；没有采集到数据时显示「暂无采集指标」，不注入演示数据充量级。若平台接口恢复可用，或在 `CRAWLER_HTTP_SOURCES` 中配置了候选端点与 `rss` 订阅地址，量级会随之上升，可从该指标页直接看出瓶颈在哪一道阀门。
+
+## 界面布局
+
+采用「左侧主导航 + 精简顶部栏」的全局框架：顶部只放品牌、运行状态与用户信息，全部 12 个页面入口集中在左侧栏——上方 5 个一级入口（首页/态势/事件/报告/分析），下方按「研判工具 / 数据与处置 / 系统管理」三组折叠合并，默认只展开当前页面所属分组，避免平铺十几个链接；侧栏可一键收起为 64px 图标轨，窄屏强制图标轨、点击展开为覆盖式侧栏，保证任何宽度下都能到达所有页面。系统首页按驾驶舱重排——顶部 KPI 条、左侧大幅全局态势地图、右侧实时事件流与热点监控状态、下方 2×2 图表栅格、底部数据源健康度。地图页同步改为紧凑 KPI 条加「地图 + 事件清单」栅格。全部使用 CSS Grid/Flex 与现有黑白灰加蓝色强调的视觉体系，在 1200/900/640px 断点下自适应，不新增页面与依赖。
+
 ## 术语小词典
 
 - **多源异构数据**：从微博、抖音、小红书等不同平台采来的内容，格式和字段各不相同。系统先把它们清洗成统一结构，才能放在一起统计和比较。
@@ -215,3 +237,8 @@ pnpm build
 - **JWT（登录令牌）**：登录后由服务端签发的一串带签名的字符串，前端之后每次请求都带上它来表明身份。它有有效期，过期后需要重新登录或刷新。
 - **geo / 经纬度投影**：`geo` 这里指带地理坐标的数据接口，返回事件所在的经度和纬度；由于地球表面是球面，需要按一定规则把经纬度换算成平面上的横纵坐标，这个换算就是投影。地图组件用简易墨卡托投影把坐标画到 SVG 画布上。
 - **热榜流量指数**：把点赞、评论、转发、上榜位置等公开互动数据折算成一个综合数值，用来衡量话题的受关注程度。数值越高，说明传播热度越大，地图上对应的圆点也越大。
+- **并发任务池**：同时开几条「采集流水线」干活，并限制最多几条，避免一个慢任务堵住后面所有任务。池满时新任务会等待或被拒绝，而不是无限堆积。
+- **游标 / 翻页**：平台一次只返回一页数据，翻页就是按页码或「下一页标记（游标）」继续请求后续页面，直到拿够条数或没有新内容。
+- **去重丢弃**：同一条内容被多次采到时只保留一份，其余记入「去重丢弃数」。它解释了为什么「采了很多次」不等于「入库多了很多条」。
+- **数据源健康度**：按数据源统计请求次数、成功率、平均耗时和最近一次失败原因，用来快速判断量级小是「没触发」「被拦截」还是「解析失败」。
+- **响应式断点**：页面宽度缩到某个值（如 900px）时自动切换布局规则，让导航和内容在窄屏上仍然可读可用。
