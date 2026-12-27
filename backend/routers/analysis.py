@@ -251,3 +251,128 @@ async def get_geo_distribution(
             },
         },
     }
+
+
+@router.get("/timeline")
+async def get_event_timeline(
+    hours: int = Query(168, ge=1, le=720),
+    buckets: int = Query(24, ge=2, le=96),
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    """态势动态推演：按时间分桶返回真实事件与其真实经纬度。
+
+    坐标只来自两处：GeoUtils 省市字典命中的中文地名，或官方源文章正文里的
+    「经纬度 lon,lat」字段。没有坐标的事件只计入数量，绝不凭空造点。
+    """
+    import re
+    from datetime import datetime, timezone
+    from models.event import Event, EventArticle
+    from utils.geo_utils import GeoUtils
+
+    end = now_bjt()
+    start = end - timedelta(hours=hours)
+    span = (end - start) / buckets
+    result = await db.execute(
+        select(Event).where(Event.first_seen_at >= start)
+        .order_by(Event.first_seen_at).limit(10000)
+    )
+    events = result.scalars().all()
+
+    # 官方结构化源（USGS/EONET）文章正文里带真实经纬度，一次 join 取出
+    coord_map: Dict[int, tuple] = {}
+    try:
+        rows = await db.execute(
+            select(EventArticle.event_id, Article.content)
+            .join(Article, Article.id == EventArticle.article_id)
+        )
+        coord_re = re.compile(r"经纬度\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)")
+        for event_id, content in rows.all():
+            if event_id in coord_map or not content:
+                continue
+            found = coord_re.search(str(content))
+            if found:
+                try:
+                    coord_map[int(event_id)] = (float(found.group(1)), float(found.group(2)))
+                except (TypeError, ValueError):
+                    continue
+    except Exception:
+        pass
+
+    locations = getattr(GeoUtils, "IP_LOCATION_MAP", {}) or {}
+    extract = getattr(GeoUtils, "extract_location_from_text", None)
+
+    def locate(text: str):
+        if callable(extract):
+            try:
+                found = extract(text)
+                if isinstance(found, str) and found in locations:
+                    return found, locations[found]
+                if isinstance(found, (tuple, list)) and len(found) == 2:
+                    return str(found[0]), found[1]
+            except Exception:
+                pass
+        for name, coord in locations.items():
+            if name and name in (text or ""):
+                return name, coord
+        return None
+
+    out = []
+    for index in range(buckets):
+        bucket_start = start + span * index
+        out.append({
+            "index": index,
+            "start": bucket_start.isoformat(),
+            "end": (bucket_start + span).isoformat(),
+            "label": bucket_start.strftime("%m-%d %H时"),
+            "count": 0, "high_risk": 0, "points": [],
+        })
+
+    point_cap = 300
+    located = 0
+    for event in events:
+        seen = event.first_seen_at
+        if seen is None:
+            continue
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+        index = int((seen - start) / span)
+        if index < 0 or index >= buckets:
+            continue
+        bucket = out[index]
+        bucket["count"] += 1
+        risk = getattr(event.risk_level, "value", event.risk_level) or "low"
+        if risk in ("high", "critical"):
+            bucket["high_risk"] += 1
+        position = coord_map.get(event.id)
+        name = "经纬度落点"
+        if position is None:
+            found = locate(f"{event.title or ''} {event.summary or ''} {event.category or ''}")
+            if found:
+                name, position = found
+        if position is None or len(bucket["points"]) >= point_cap:
+            continue
+        try:
+            lng, lat = float(position[0]), float(position[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not (-180 <= lng <= 180 and -90 <= lat <= 90):
+            continue
+        bucket["points"].append({
+            "id": event.id,
+            "title": event.title,
+            "lat": lat, "lng": lng,
+            "location": name,
+            "risk_level": risk,
+            "heat_score": float(event.heat_score or 0),
+        })
+        located += 1
+
+    return {
+        "success": True,
+        "data": {
+            "range": {"start": start.isoformat(), "end": end.isoformat()},
+            "buckets": out, "total": len(events),
+            "located": located, "point_cap": point_cap,
+        },
+    }

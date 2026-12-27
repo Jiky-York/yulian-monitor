@@ -232,27 +232,33 @@ def _trigger_auto_event_generation_in_background(db_url: str):
     threading.Thread(target=_worker, daemon=True).start()
 
 
-# 本地灾害主题词典：AI 接口不可用时的可解释降级规则
+# 本地灾害主题词典：AI 接口不可用时的可解释降级规则（保留原名与原内容供兼容）
 DISASTER_WORDS = (
     "地震", "暴雨", "洪水", "台风", "滑坡", "泥石流", "火灾", "内涝", "暴雪", "干旱",
     "塌方", "海啸", "高温", "寒潮", "山火", "灾情", "受灾", "救援", "应急", "预警",
     "震级", "余震", "积水", "溃堤", "避险", "转移", "伤亡", "失联", "灾后", "速报",
 )
+# 真实数据不只有灾害速报，也有官方通报与公开舆情话题；合并词表并去重，保持原有顺序
+OPINION_WORDS = (
+    "舆情", "热点", "热议", "讨论", "传播", "关注", "通报", "事件", "话题", "舆论",
+    "风暴", "山火", "灾情", "速报",
+)
+RELEVANCE_WORDS = tuple(dict.fromkeys(DISASTER_WORDS + OPINION_WORDS))
 
 
 def _local_relevance_filter(results: list, keyword: str) -> list:
-    """不用大模型的规则过滤：命中灾害主题词才入库，理由可追溯。"""
+    """不用大模型的规则过滤：正文命中灾害/舆情主题词才入库，理由可追溯。"""
     annotated = []
     for item in results:
         row = dict(item)
         content = str(row.get("content") or "")
         # 只用正文判定相关性：搜索关键词本身往往就含「地震」等词，
         # 若把关键词拼进待判定文本，任何噪声都会被误判为相关。
-        passed = any(word in content for word in DISASTER_WORDS)
+        passed = any(word in content for word in RELEVANCE_WORDS)
         row["ai_passed"] = passed
         row["ai_filter_reason"] = (
-            f"本地规则：正文命中灾害主题词，关键词「{keyword}」（AI 接口不可用时的降级过滤）" if passed
-            else "本地规则：正文未命中灾害主题词，判为噪声"
+            f"本地规则：正文命中灾害/舆情主题词，关键词「{keyword}」（AI 接口不可用时的降级过滤）" if passed
+            else "本地规则：正文未命中灾害/舆情主题词，判为噪声"
         )
         annotated.append(row)
     return annotated
@@ -267,7 +273,7 @@ def _annotate_results(raw_results: list, ai_api_key: str, ai_base_url: str,
     key = (ai_api_key or "").strip()
     placeholder = not key or "replace-with" in key or key == "<empty>"
     if placeholder:
-        logger.info("[CrawlerService] 未配置有效 AI 密钥，使用本地灾害主题规则过滤")
+        logger.info("[CrawlerService] 未配置有效 AI 密钥，使用本地灾害/舆情主题规则过滤")
         return _local_relevance_filter(raw_results, keyword), "local"
     try:
         from services.ai_filter_service import AIFilter

@@ -112,7 +112,11 @@ Copy-Item .env.example .env
 | `CRAWLER_HTTP_TIMEOUT` | 单次公开接口请求的超时秒数，默认 `12` |
 | `CRAWLER_HTTP_SOURCES` | 自定义各平台公开接口地址的 JSON 对象；`hot`/`search` 可填单个地址或候选地址数组，另可填 `rss` 订阅地址，默认 `{}` |
 | `CRAWLER_FIXTURE_PATH` | 本地离线演示样本文件路径；留空表示请求真实公开接口 |
-| `OFFICIAL_SOURCES` | 气象、地震、公众号等补充数据源的 JSON 数组，默认 `[]` |
+| `OFFICIAL_SOURCES` | 气象、地震、公众号等补充数据源的 JSON 数组；默认配置两个 enabled+bulk 的真实官方源（USGS 近 30 天地震速报、NASA EONET 开放灾害事件） |
+| `PUBLIC_OPINION_SOURCES` | 公开舆情/新闻数据源的 JSON 数组，默认 `[]`（使用内置默认三源：HN Algolia、GDELT、新浪新闻要闻 RSS；显式配置为全部 `enabled=false` 即关闭） |
+| `OFFICIAL_SYNC_LIMIT` | 每轮官方源批量同步的条数上限（1..5000），默认 `2600` |
+| `OPINION_SYNC_LIMIT` | 每轮舆情源批量同步的条数上限（1..5000），默认 `1300` |
+| `AUTO_EVENT_LIMIT` | 自动事件归并参考的文章量级上限，默认 `1500` |
 | `MONITOR_ENABLED` | 是否开启热点流量监控，默认开启 |
 | `MONITOR_INTERVAL_MINUTES` | 每隔多少分钟查看一次热榜，默认 `5` |
 | `MONITOR_HOT_THRESHOLD` | 热榜流量指数的触发门槛，默认 `10000` |
@@ -170,8 +174,8 @@ pnpm dev
 | 认证 | `POST /api/auth/login`、`POST /api/auth/register`、`POST /api/auth/refresh` |
 | 管理 | `GET /api/admin/users`、`PATCH /api/admin/users/{id}`、`DELETE /api/admin/users/{id}`、`GET /api/admin/stats` |
 | 文章 | `GET /api/articles/`、`GET /api/articles/{id}` |
-| 分析 | `GET /api/analysis/sentiment`、`GET /api/analysis/trend`、`GET /api/analysis/hotspots`、`GET /api/analysis/platform-comparison`、`GET /api/analysis/geo` |
-| 爬虫 | `POST /api/crawler/trigger`、`POST /api/crawler/batch`、`GET /api/crawler/pool`、`GET /api/crawler/metrics`、`GET /api/crawler/status`、`GET /api/crawler/jobs`、`GET /api/crawler/jobs/statistics` |
+| 分析 | `GET /api/analysis/sentiment`、`GET /api/analysis/trend`、`GET /api/analysis/hotspots`、`GET /api/analysis/platform-comparison`、`GET /api/analysis/geo`、`GET /api/analysis/timeline` |
+| 爬虫 | `POST /api/crawler/trigger`、`POST /api/crawler/batch`、`POST /api/crawler/public-sync`、`GET /api/crawler/pool`、`GET /api/crawler/metrics`、`GET /api/crawler/status`、`GET /api/crawler/jobs`、`GET /api/crawler/jobs/statistics` |
 | 监控 | `GET /api/monitor/status`、`GET /api/monitor/topics`、`POST /api/monitor/check`、`POST /api/monitor/start`、`POST /api/monitor/stop`、`PATCH /api/monitor/config` |
 | 事件 | `GET /api/events`、`GET /api/events/statistics`、`GET /api/events/{id}`、`GET /api/events/{id}/articles`、`GET /api/events/{id}/timeline` |
 | 研判 | `POST /api/events/{id}/assess`、`POST /api/events/{id}/response-plan` |
@@ -217,9 +221,21 @@ pnpm build
 
 **可观测，不造假**：`GET /api/crawler/metrics` 返回近 60 分钟的真实指标——请求数、成功率、平均耗时、解析条数、入库条数、去重丢弃数、各数据源最近错误、近期任务与任务池状态，以及近 10 分钟按分钟聚合的吞吐。首页「数据源健康度」只展示这些真实数字；没有采集到数据时显示「暂无采集指标」，不注入演示数据充量级。若平台接口恢复可用，或在 `CRAWLER_HTTP_SOURCES` 中配置了候选端点与 `rss` 订阅地址，量级会随之上升，可从该指标页直接看出瓶颈在哪一道阀门。
 
+### 真实公开数据源批量同步
+
+**新增的真实公开数据源**：USGS 近 30 天全球地震速报（`all_month.geojson`，万级真实速报）、NASA EONET 开放自然灾害事件（`limit=1000`）、Hacker News Algolia 讨论（`hitsPerPage=1000`）、GDELT DOC 2.0 全球新闻 ArtList、新浪新闻要闻 RSS。前两个是 `enabled`+`bulk` 的官方结构化源，由 `OFFICIAL_SOURCES` 配置，只有在显式 `bulk=True` 的批量同步中才请求，不会被 5 分钟一次的热榜探测或关键词搜索反复下载；后三源由 `PUBLIC_OPINION_SOURCES` 配置，留 `[]` 即使用内置默认配置。官方数据以中文包裹真实速报/灾情正文，舆情数据以「舆情热点」包裹真实标题，都带真实 `publish_time`、`source_url` 与来源名称，统一为文章结构后走同一套相关性标注、去重入库与指标埋点。
+
+**手动同步**：管理员可调用 `POST /api/crawler/public-sync`，请求体 `{"official_limit": 2600, "opinion_limit": 1300}`，两个字段均可省略（省略时用配置默认值），取值 1..5000。该操作是阻塞耗时任务，服务端放在线程池执行，返回 `{"success": true, "data": {...}}`；重复同步会立即返回 `{"skipped": true, "reason": "同步进行中"}`，单源限流/失败只记入 `errors`，不会让接口 500。`data` 给出 `collected`、`saved`、`duplicates`、`passed`、`filtered`、`topics`、`errors` 与 `duration_seconds`。
+
+**启动自动同步**：服务 lifespan 启动时投递一次 daemon 后台线程执行同一同步流程，仅当 `OFFICIAL_SOURCES` 含 enabled bulk 源或 `PUBLIC_OPINION_SOURCES` 未显式关闭时才跑；失败只记 warning，不阻断 API，也不会在每次 `import main` 时触发。同步完成后自动触发后台事件生成与预警求值，形成「采集 → 事件 → 预警」闭环。
+
+**新增配置项**：`PUBLIC_OPINION_SOURCES`、`OFFICIAL_SYNC_LIMIT`（默认 2600）、`OPINION_SYNC_LIMIT`（默认 1300）、`AUTO_EVENT_LIMIT`（默认 1500），以及 `OFFICIAL_SOURCES` 中两个真实 bulk 源的默认启用配置。
+
+**事件范围与数据真实性**：事件不再局限于灾害类，也覆盖舆情类事件（HN 讨论、GDELT 新闻、新浪要闻等真实公开内容），用本地相关性规则标注后入库并参与事件归并，从而把文章数与事件数提升到千级量级。全部条数都来自真实公开接口的真实响应，系统不注入任何演示/合成数据充量级；接口限流、空响应或解析失败都如实记入 `errors`，可在 `GET /api/crawler/metrics` 中查看真实产出与瓶颈。
+
 ## 界面布局
 
-采用「左侧主导航 + 精简顶部栏」的全局框架：顶部只放品牌、运行状态与用户信息，全部 12 个页面入口集中在左侧栏——上方 5 个一级入口（首页/态势/事件/报告/分析），下方按「研判工具 / 数据与处置 / 系统管理」三组折叠合并，默认只展开当前页面所属分组，避免平铺十几个链接；侧栏可一键收起为 64px 图标轨，窄屏强制图标轨、点击展开为覆盖式侧栏，保证任何宽度下都能到达所有页面。系统首页按驾驶舱重排——顶部 KPI 条、左侧大幅全局态势地图、右侧实时事件流与热点监控状态、下方 2×2 图表栅格、底部数据源健康度。地图页同步改为紧凑 KPI 条加「地图 + 事件清单」栅格。全部使用 CSS Grid/Flex 与现有黑白灰加蓝色强调的视觉体系，在 1200/900/640px 断点下自适应，不新增页面与依赖。
+采用「左侧主导航 + 精简顶部栏」的全局框架：顶部只放品牌、运行状态与用户信息，全部 12 个页面入口集中在左侧栏——上方 5 个一级入口（首页/态势/事件/报告/分析），下方按「研判工具 / 数据与处置 / 系统管理」三组折叠合并，默认只展开当前页面所属分组，避免平铺十几个链接；侧栏可一键收起为 64px 图标轨，窄屏强制图标轨、点击展开为覆盖式侧栏，保证任何宽度下都能到达所有页面。系统首页按驾驶舱重排——顶部 KPI 条、左侧大幅全局态势地图、右侧实时事件流与热点监控状态、下方 2×2 图表栅格、底部数据源健康度。地图页同步改为紧凑 KPI 条加「地图 + 事件清单」栅格，并在下方加入「态势动态推演」：参考天气预报降水云的播报方式，用 `GET /api/analysis/timeline?hours=168&buckets=24` 把真实事件按时间分桶，播放/暂停、时间轴拖动与 1x/2x/4x 倍速控制下，云团按相邻桶做淡入淡出、位移与扩散插值。云团只落在真实经纬度（中文省市字典或官方速报正文的「经纬度」字段）上，没有坐标的事件只计入数量，不编造位置；接口不可用时降级为「暂无推演数据」空态。全部使用 CSS Grid/Flex 与现有黑白灰加蓝色强调的视觉体系，在 1200/900/640px 断点下自适应，不新增页面与依赖。
 
 ## 术语小词典
 

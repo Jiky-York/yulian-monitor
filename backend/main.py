@@ -1,5 +1,7 @@
+import json
 import time
 import logging
+import threading
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,6 +29,32 @@ logger = logging.getLogger("access")
 error_logger = logging.getLogger("error")
 
 
+def _public_sync_enabled() -> bool:
+    """官方 bulk 源开启，或舆情源未被显式关闭时，才在启动时同步真实公开数据。"""
+    if any(s.get("enabled") and s.get("bulk") for s in settings.official_sources_list):
+        return True
+    raw = (settings.public_opinion_sources or "").strip()
+    if raw.lower() in ("false", "off", "disabled", "null", "none"):
+        return False
+    try:
+        parsed = json.loads(raw or "[]")
+    except (ValueError, TypeError):
+        return True  # 配置无法解析时按未显式关闭处理，使用默认源
+    if isinstance(parsed, list) and parsed:
+        # 显式给出源列表且全部 enabled=False 才算关闭
+        return any(not isinstance(s, dict) or s.get("enabled", True) for s in parsed)
+    return True  # 空数组 = 使用内置默认三源
+
+
+def _run_startup_public_sync():
+    try:
+        from services.public_sync_service import sync_public_sources
+        result = sync_public_sources()
+        logging.getLogger(__name__).info("公开数据源启动同步完成: %s", result)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("公开数据源启动同步失败（不影响 API 服务）: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
@@ -48,6 +76,15 @@ async def lifespan(app: FastAPI):
                 len(submitted), len(keywords))
     except Exception as exc:
         logging.getLogger(__name__).warning("常规巡检关键词投递失败（不影响 API 服务）: %s", exc)
+    # 真实公开数据源批量同步：仅在 lifespan 内启动一次 daemon 线程，import 不触发
+    try:
+        if _public_sync_enabled():
+            threading.Thread(target=_run_startup_public_sync, daemon=True,
+                             name="public-sync-startup").start()
+        else:
+            logging.getLogger(__name__).info("公开数据源同步未启用，跳过启动同步")
+    except Exception as exc:
+        logging.getLogger(__name__).warning("公开数据源启动同步投递失败（不影响 API 服务）: %s", exc)
     yield
     try:
         from services.scheduler_service import stop_scheduler

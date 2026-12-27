@@ -30,6 +30,17 @@ MAX_CREDIBILITY_JSON_ITEMS = 20  # 单个字典/列表最多保留的元素数
 MAX_CREDIBILITY_TEXT = 500  # 快照中单段文本的最大长度
 
 
+def _auto_event_limit() -> int:
+    """每轮自动事件生成的文章上限；配置不可用时回退 1500，并 clamp 到 100..5000。"""
+    try:
+        from config import get_settings
+        value = int(get_settings().auto_event_limit)
+    except Exception as e:
+        logger.warning(f"读取 auto_event_limit 失败，回退 1500: {e}")
+        value = 1500
+    return max(100, min(5000, value))
+
+
 class AutoEventService:
     """自动事件生成服务"""
     
@@ -68,7 +79,7 @@ class AutoEventService:
                 )
             )
             .order_by(Article.created_at.desc())
-            .limit(100)  # 限制数量，避免一次处理太多
+            .limit(_auto_event_limit())  # 限制数量，避免一次处理太多
         )
         unlinked_articles = list(result.scalars().all())
         
@@ -119,11 +130,13 @@ class AutoEventService:
         all_articles: List[Article],
     ) -> List[dict]:
         semaphore = asyncio.Semaphore(4)
+        # 先建 id -> article 映射，每簇查文章由 O(n) 降为 O(k)
+        articles_by_id = {a.id: a for a in all_articles}
 
         async def _prepare(cluster: dict) -> Optional[dict]:
             event_title = cluster.get("event_title", "未命名事件")
-            article_ids = set(cluster.get("article_ids", []))
-            cluster_articles = [a for a in all_articles if a.id in article_ids]
+            article_ids = set(cluster.get("article_ids", []) or [])
+            cluster_articles = [articles_by_id[aid] for aid in article_ids if aid in articles_by_id]
             if not cluster_articles:
                 logger.warning(f"事件 {event_title} 没有关联文章，跳过")
                 return None

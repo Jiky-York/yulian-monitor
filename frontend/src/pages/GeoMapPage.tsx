@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { Layout } from '../components/Layout';
 import { GeoMap, RISK_COLORS, RISK_LABELS } from '../components/GeoMap';
 import type { GeoPoint } from '../components/GeoMap';
+import { EvolutionPlayback } from '../components/EvolutionPlayback';
 import apiClient from '../api/client';
 import { Activity, RefreshCw, ArrowRight, Layers } from 'lucide-react';
 
@@ -191,6 +192,9 @@ export default function GeoMapPage() {
                         </div>
                     </div>
                 </div>
+
+                {/* ── 态势动态推演：降水云式时间桶演进 ── */}
+                <EvolutionPlayback />
             </div>
         </Layout>
     );

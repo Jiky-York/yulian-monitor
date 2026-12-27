@@ -1,7 +1,9 @@
 import logging
 from datetime import datetime
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
@@ -22,6 +24,20 @@ class CrawlerBatchRequest(BaseModel):
     keywords: list[str]
     platform: str = "all"
     max_results: int = Field(20, ge=1, le=200)
+
+
+class PublicSyncRequest(BaseModel):
+    official_limit: Optional[int] = Field(None, ge=1, le=5000)
+    opinion_limit: Optional[int] = Field(None, ge=1, le=5000)
+
+
+def _public_sync_error_data(reason: str) -> dict:
+    """同步异常时仍返回与正常结果同形状的 data，避免前端拿到 500。"""
+    return {
+        "skipped": False, "collected": 0, "saved": 0, "duplicates": 0,
+        "passed": 0, "filtered": 0, "topics": 0, "errors": [reason],
+        "duration_seconds": 0.0,
+    }
 
 
 def _empty_metrics() -> dict:
@@ -56,6 +72,21 @@ async def batch(body: CrawlerBatchRequest, _: User = Depends(require_admin)):
     task_ids = trigger_batch(body.keywords, body.platform, body.max_results, settings)
     return {"success": True, "data": {"submitted": task_ids, "count": len(task_ids),
                                       "pool": get_pool_status()}}
+
+
+@router.post("/public-sync")
+async def public_sync(body: Optional[PublicSyncRequest] = None,
+                      _: User = Depends(require_admin)):
+    """手动同步真实公开数据源；阻塞耗时任务放到线程池执行，不占用事件循环。"""
+    try:
+        from services.public_sync_service import sync_public_sources
+        official_limit = body.official_limit if body else None
+        opinion_limit = body.opinion_limit if body else None
+        data = await run_in_threadpool(sync_public_sources, official_limit, opinion_limit)
+    except Exception as exc:
+        logger.warning("[CrawlerRouter] 公开数据源同步失败: %s", exc)
+        data = _public_sync_error_data("公开数据源同步失败 %s: %s" % (type(exc).__name__, exc))
+    return {"success": True, "data": data}
 
 
 @router.get("/pool")

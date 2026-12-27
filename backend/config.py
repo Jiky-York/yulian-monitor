@@ -46,6 +46,13 @@ class Settings(BaseSettings):
     crawler_batch_keywords: str = Field("", env="CRAWLER_BATCH_KEYWORDS")
     # 官方结构化数据源与公众号等补充数据源（JSON 数组）
     official_sources: str = Field("[]", env="OFFICIAL_SOURCES")
+    # 公开舆情 / 新闻数据源（JSON 数组，[] 表示使用内置默认三源）
+    public_opinion_sources: str = Field("[]", env="PUBLIC_OPINION_SOURCES")
+    # 真实公开数据源批量同步的每轮条数上限（1..5000）
+    official_sync_limit: int = Field(2600, env="OFFICIAL_SYNC_LIMIT")
+    opinion_sync_limit: int = Field(1300, env="OPINION_SYNC_LIMIT")
+    # 自动生成事件时参考的文章量级上限
+    auto_event_limit: int = Field(1500, env="AUTO_EVENT_LIMIT")
     # 热点流量阈值监控：超过阈值且命中灾害关键词时自动发起一次定向采集
     monitor_enabled: bool = Field(True, env="MONITOR_ENABLED")
     monitor_interval_minutes: int = Field(5, env="MONITOR_INTERVAL_MINUTES")
@@ -79,6 +86,15 @@ class Settings(BaseSettings):
         import json
         try:
             data = json.loads(self.official_sources or "[]")
+            return [d for d in data if isinstance(d, dict)] if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    @property
+    def public_opinion_sources_list(self) -> list[dict]:
+        import json
+        try:
+            data = json.loads(self.public_opinion_sources or "[]")
             return [d for d in data if isinstance(d, dict)] if isinstance(data, list) else []
         except Exception:
             return []
