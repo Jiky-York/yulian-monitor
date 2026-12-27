@@ -50,6 +50,8 @@ class EventResponse(BaseModel):
     spatial_score: Optional[int] = 0
     feature_score: Optional[int] = 0
     credibility_conclusion: Optional[str]
+    # Wikimedia Commons 公开类别示意图（非事件现场照片）
+    image_url: Optional[str] = None
     article_count: int
     source_count: int
     first_seen_at: Optional[datetime]
@@ -112,6 +114,18 @@ async def create_event(
     )
     await db.commit()
     return {"success": True, "data": EventResponse.model_validate(event)}
+
+
+@router.post("/recategorize")
+async def recategorize_events_route(
+    db: AsyncSession = Depends(get_db),
+    current_user=Depends(require_admin),
+):
+    """管理员批量执行规则层面事件概括与重分类，并补齐类别示意图"""
+    from services.event_summary_service import recategorize_events
+
+    result = await recategorize_events(db)
+    return {"success": True, "data": result}
 
 
 @router.get("/{event_id}")

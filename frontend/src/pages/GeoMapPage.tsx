@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Layout } from '../components/Layout';
+import { StreamStatus } from '../components/StreamStatus';
+import type { StreamMode } from '../components/StreamStatus';
 import { GeoMap, RISK_COLORS, RISK_LABELS } from '../components/GeoMap';
 import type { GeoPoint } from '../components/GeoMap';
 import { EvolutionPlayback } from '../components/EvolutionPlayback';
@@ -35,8 +37,19 @@ export default function GeoMapPage() {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const [updatedAt, setUpdatedAt] = useState('');
+    const [refreshMs, setRefreshMs] = useState(30_000);
+    const inFlight = useRef(false);
+
+    // SSE 快照进入实时态时把 30 秒刷新加速到实时间隔，回到 polling 恢复
+    const handleModeChange = useCallback((mode: StreamMode, intervalSeconds: number) => {
+        setRefreshMs(mode === 'realtime'
+            ? Math.min(5_000, Math.max(2_000, intervalSeconds * 1_000))
+            : 30_000);
+    }, []);
 
     const fetchData = useCallback(async () => {
+        if (inFlight.current) return;
+        inFlight.current = true;
         try {
             const res = await apiClient.get<GeoResponse>('/api/analysis/geo');
             const payload = res.data?.data;
@@ -61,15 +74,16 @@ export default function GeoMapPage() {
             setSummary(EMPTY_SUMMARY);
             setError('地理数据加载失败，已切换为空态展示，请稍后重试');
         } finally {
+            inFlight.current = false;
             setLoading(false);
         }
     }, []);
 
     useEffect(() => {
         fetchData();
-        const timer = setInterval(fetchData, 30_000);
+        const timer = setInterval(fetchData, refreshMs);
         return () => clearInterval(timer);
-    }, [fetchData]);
+    }, [fetchData, refreshMs]);
 
     const active = points.find((point) => String(point.id) === String(activeId)) ?? null;
     const sortedPoints = [...points].sort((a, b) => (Number(b.heat_score) || 0) - (Number(a.heat_score) || 0));
@@ -88,6 +102,11 @@ export default function GeoMapPage() {
                         <RefreshCw size={14} strokeWidth={1.8} />
                         刷新态势
                     </button>
+                </div>
+
+                {/* ── 页面头部下方：数据流实时监控条 ── */}
+                <div className="stream-slot">
+                    <StreamStatus onModeChange={handleModeChange} />
                 </div>
 
                 {/* ── 关键指标：紧凑 KPI 条 ── */}
@@ -112,8 +131,9 @@ export default function GeoMapPage() {
                     <div className="panel cockpit-main">
                         <div className="panel-header">
                             <h3 className="panel-title"><Activity size={16} strokeWidth={2} />中国行政区划 · 事件分布</h3>
+                            <span className="map-layer-hint"><Layers size={13} strokeWidth={1.8} />图层切换：行政轮廓 / 卫星影像 / 地形晕渲（地图右上角控件）</span>
                             <span className="panel-subtitle">
-                                {updatedAt ? `更新于 ${updatedAt} · 每 30 秒自动刷新` : '每 30 秒自动刷新'}
+                                {updatedAt ? `更新于 ${updatedAt} · 每 ${refreshMs / 1_000} 秒自动刷新` : `每 ${refreshMs / 1_000} 秒自动刷新`}
                             </span>
                         </div>
                         {loading ? (

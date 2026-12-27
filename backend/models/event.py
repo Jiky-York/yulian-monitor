@@ -31,6 +31,8 @@ class Event(Base):
     title = Column(String(256), nullable=False)
     summary = Column(Text, nullable=True)
     category = Column(String(64), index=True, nullable=True)
+    # 类别示意图（Wikimedia Commons 公开图片），不是事件现场照片
+    image_url = Column(String(512), nullable=True)
     status = Column(Enum(EventStatus), default=EventStatus.new, index=True)
     heat_score = Column(Float, default=0.0)
     sentiment_score = Column(Float, default=0.0)

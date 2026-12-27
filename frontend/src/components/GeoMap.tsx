@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { MapPin } from 'lucide-react';
 import chinaGeoText from '../assets/china.geo.json?raw';
+import './GeoMap.css';
 
 // ── 事件地理标注点（与 /api/analysis/geo 返回结构一致）──────────────
 export interface GeoPoint {
@@ -15,13 +16,23 @@ export interface GeoPoint {
     credibility_score: number;
 }
 
+// ── 可切换的底图图层 ─────────────────────────────────────────────
+export type MapLayer = 'outline' | 'satellite' | 'terrain';
+
 interface GeoMapProps {
     points: GeoPoint[];
     height?: number;
     onSelect?: (p: GeoPoint) => void;
     showLegend?: boolean;
     activeId?: number | string | null;
+    layer?: MapLayer;
 }
+
+const LAYER_OPTIONS: { value: MapLayer; label: string }[] = [
+    { value: 'outline', label: '行政轮廓' },
+    { value: 'satellite', label: '卫星影像' },
+    { value: 'terrain', label: '地形晕渲' },
+];
 
 interface GeoFeature {
     properties: { name: string; adcode: number | string };
@@ -50,7 +61,12 @@ const MAIN_BOUNDS = { minLng: 73, maxLng: 136, minLat: 16, maxLat: 55 };
 const INSET_BOUNDS = { minLng: 106, maxLng: 124, minLat: 3, maxLat: 25 };
 const INSET_BOX = { x: 858, y: 508, w: 126, h: 192 };
 
-type Projector = (lng: number, lat: number) => [number, number];
+interface Projector {
+    (lng: number, lat: number): [number, number];
+    offX: number;
+    offY: number;
+    scale: number;
+}
 interface Bounds { minLng: number; maxLng: number; minLat: number; maxLat: number }
 interface Box { x: number; y: number; w: number; h: number }
 
@@ -69,7 +85,15 @@ function createProjector(bounds: Bounds, box: Box): Projector {
     const scale = Math.min(w / spanX, h / spanY);
     const offX = x + (w - spanX * scale) / 2;
     const offY = y + (h - spanY * scale) / 2;
-    return (lng, lat) => [offX + (lng - minLng) * RAD * scale, offY + (top - mercatorY(lat)) * scale];
+    // 附带偏移与比例尺，供 Web Mercator 瓦片层做像素级对齐
+    const project = ((lng: number, lat: number): [number, number] => [
+        offX + (lng - minLng) * RAD * scale,
+        offY + (top - mercatorY(lat)) * scale,
+    ]) as Projector;
+    project.offX = offX;
+    project.offY = offY;
+    project.scale = scale;
+    return project;
 }
 
 function ringsOf(feature: GeoFeature): number[][][] {
@@ -89,6 +113,47 @@ function buildPath(rings: number[][][], project: Projector): string {
 const geo = JSON.parse(chinaGeoText) as GeoCollection;
 const projectMain = createProjector(MAIN_BOUNDS, { x: 0, y: 0, w: WIDTH, h: HEIGHT });
 const projectInset = createProjector(INSET_BOUNDS, INSET_BOX);
+
+// ── 真实瓦片底图：Web Mercator 世界像素与 projectMain 精确对齐 ──────
+// ArcGIS 公开服务无需 API key，z=4 即可覆盖 MAIN_BOUNDS 且瓦片数量最少
+const TILE_Z = 4;
+const TILE_SIZE = 256;
+const TILE_WORLD = TILE_SIZE * 2 ** TILE_Z;
+type TileLayer = Exclude<MapLayer, 'outline'>;
+
+const TILE_SERVICES: Record<TileLayer, string> = {
+    satellite: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile',
+    terrain: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Shaded_Relief/MapServer/tile',
+};
+
+// 世界像素 (X,Y) → SVG (tx + X*s, ty + Y*s)，s = 2π·scale/W
+const TILE_S = 2 * Math.PI * projectMain.scale / TILE_WORLD;
+const TILE_TX = projectMain.offX - ((MAIN_BOUNDS.minLng + 180) / 360 * TILE_WORLD) * TILE_S;
+const TILE_TY = projectMain.offY + (mercatorY(MAIN_BOUNDS.maxLat) - Math.PI / 2) * projectMain.scale;
+
+interface MapTile { key: string; href: string; x: number; y: number }
+
+function buildTiles(service: string): MapTile[] {
+    const maxIndex = 2 ** TILE_Z - 1;
+    const worldX = (svgX: number) => (svgX - TILE_TX) / TILE_S;
+    const worldY = (svgY: number) => (svgY - TILE_TY) / TILE_S;
+    const fromX = Math.max(0, Math.floor(worldX(0) / TILE_SIZE));
+    const toX = Math.min(maxIndex, Math.floor(worldX(WIDTH) / TILE_SIZE));
+    const fromY = Math.max(0, Math.floor(worldY(0) / TILE_SIZE));
+    const toY = Math.min(maxIndex, Math.floor(worldY(HEIGHT) / TILE_SIZE));
+    const tiles: MapTile[] = [];
+    for (let y = fromY; y <= toY; y++) {
+        for (let x = fromX; x <= toX; x++) {
+            tiles.push({ key: `${x}/${y}`, href: `${service}/${TILE_Z}/${y}/${x}`, x, y });
+        }
+    }
+    return tiles;
+}
+
+const TILES: Record<TileLayer, MapTile[]> = {
+    satellite: buildTiles(TILE_SERVICES.satellite),
+    terrain: buildTiles(TILE_SERVICES.terrain),
+};
 const provincePaths = geo.features
     .filter((feature) => !!feature.properties.name)
     .map((feature) => ({ name: feature.properties.name, d: buildPath(ringsOf(feature), projectMain) }));
@@ -118,10 +183,18 @@ interface DrawnPoint {
 
 interface HoverState { point: GeoPoint; x: number; y: number }
 
-export function GeoMap({ points, height = 420, onSelect, showLegend = true, activeId = null }: GeoMapProps) {
+export function GeoMap({ points, height = 420, onSelect, showLegend = true, activeId = null, layer: layerProp = 'outline' }: GeoMapProps) {
     const wrapRef = useRef<HTMLDivElement>(null);
     const [hover, setHover] = useState<HoverState | null>(null);
     const [wrapWidth, setWrapWidth] = useState(WIDTH);
+    const [layer, setLayer] = useState<MapLayer>(layerProp);
+    const [failedTiles, setFailedTiles] = useState<Set<string>>(() => new Set());
+    const clipId = `geo-main-clip-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
+
+    // 外部 prop 作为初始/同步值，控件本身始终可独立切换
+    useEffect(() => setLayer(layerProp), [layerProp]);
+    // 切换图层时清空失败记录，让新图层的瓦片重新尝试一次（不循环重试）
+    useEffect(() => setFailedTiles(new Set()), [layer]);
 
     // 跟随容器宽度变化，保证悬浮卡与图例始终贴合等比缩放后的地图
     useEffect(() => {
@@ -172,8 +245,19 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
     const mapLeft = (wrapWidth - WIDTH * drawingScale) / 2;
     const tooltipLeft = hover ? Math.min(Math.max(hover.x + 14, 8), Math.max(8, wrapWidth - 236)) : 0;
 
+    const tileLayer: TileLayer | null = layer === 'outline' ? null : layer;
+    // 瓦片全部不可用时回退到轮廓配色，保证省界在任何网络条件下都清晰可见
+    const tileFallback = tileLayer !== null && failedTiles.size >= TILES[tileLayer].length;
+    const tileStrokes = tileLayer !== null && !tileFallback;
+    const hideTile = (key: string) => setFailedTiles((prev) => {
+        if (prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+    });
+
     return (
-        <div ref={wrapRef} style={{ position: 'relative', width: '100%', height, background: '#FCFDFE', overflow: 'hidden' }}>
+        <div ref={wrapRef} style={{ position: 'relative', width: '100%', height, background: tileLayer ? '#E8EDF2' : '#FCFDFE', overflow: 'hidden' }}>
             <svg
                 viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
                 width="100%"
@@ -182,6 +266,32 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                 style={{ display: 'block' }}
                 onMouseLeave={() => setHover(null)}
             >
+                {/* 瓦片层：背景之上、省界之下，按主图区域裁剪，失败瓦片逐个隐藏 */}
+                {tileLayer && (
+                    <defs>
+                        <clipPath id={clipId}><rect x={0} y={0} width={WIDTH} height={HEIGHT} /></clipPath>
+                    </defs>
+                )}
+                {tileLayer && (
+                    <g clipPath={`url(#${clipId})`}>
+                        <g transform={`translate(${TILE_TX} ${TILE_TY}) scale(${TILE_S})`}>
+                            {TILES[tileLayer]
+                                .filter((tile) => !failedTiles.has(tile.key))
+                                .map((tile) => (
+                                    <image
+                                        key={tile.key}
+                                        href={tile.href}
+                                        x={tile.x * TILE_SIZE}
+                                        y={tile.y * TILE_SIZE}
+                                        width={TILE_SIZE}
+                                        height={TILE_SIZE}
+                                        onError={() => hideTile(tile.key)}
+                                    />
+                                ))}
+                        </g>
+                    </g>
+                )}
+
                 {/* 经纬网：轻量参考线，营造指挥沙盘底图观感 */}
                 {[80, 90, 100, 110, 120, 130].map((lng) => {
                     const [x1, y1] = projectMain(lng, MAIN_BOUNDS.minLat);
@@ -199,9 +309,11 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                     <path
                         key={province.name}
                         d={province.d}
-                        fill={highlighted.has(province.name) ? '#E2E8F0' : '#F3F4F6'}
-                        stroke="#CBD5E1"
-                        strokeWidth={0.8}
+                        fill={tileStrokes
+                            ? (highlighted.has(province.name) ? 'rgba(255,255,255,0.20)' : 'rgba(255,255,255,0.03)')
+                            : (highlighted.has(province.name) ? '#E2E8F0' : '#F3F4F6')}
+                        stroke={tileStrokes ? 'rgba(255,255,255,0.80)' : '#CBD5E1'}
+                        strokeWidth={tileStrokes ? 0.9 : 0.8}
                     >
                         <title>{province.name}</title>
                     </path>
@@ -239,6 +351,29 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                     );
                 })}
             </svg>
+
+            {/* 图层切换：右上角，避开左上角图例与主要事件落点 */}
+            <div className="geo-map-layer-control">
+                <div className="geo-map-layer-switch" data-layer={layer} role="group" aria-label="地图图层">
+                    <span className="geo-map-layer-caption">图层</span>
+                    {LAYER_OPTIONS.map((option) => (
+                        <button
+                            key={option.value}
+                            type="button"
+                            className={`geo-map-layer-btn${layer === option.value ? ' is-active' : ''}`}
+                            aria-pressed={layer === option.value}
+                            onClick={() => setLayer(option.value)}
+                        >
+                            {option.label}
+                        </button>
+                    ))}
+                </div>
+                {tileLayer && failedTiles.size > 0 && (
+                    <div className="geo-map-layer-status">
+                        {tileFallback ? '影像瓦片不可用 · 已回退行政轮廓' : '部分瓦片不可用 · 已保留行政轮廓'}
+                    </div>
+                )}
+            </div>
 
             {/* 悬浮信息卡 */}
             {hover && (

@@ -1,14 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Layout } from '../components/Layout';
 import { GeoMap } from '../components/GeoMap';
 import type { GeoPoint } from '../components/GeoMap';
+import { StreamStatus } from '../components/StreamStatus';
+import type { StreamMode } from '../components/StreamStatus';
 import { api } from '../api/client';
 import type { StatsResponse, CrawlerStatusResponse } from '../api/client';
 import { useAuthStore } from '../store/auth';
 import {
     Globe, Clock, TrendingUp, Cpu, Search, Activity, AlertTriangle,
-    Map as MapIcon, Radio, Database, ShieldCheck
+    Map as MapIcon, Radio, Database, ShieldCheck, Layers
 } from 'lucide-react';
 import {
     XAxis, YAxis, Tooltip, ResponsiveContainer,
@@ -110,11 +112,47 @@ function successRate(source: MetricsSource) {
     return requests > 0 ? (Number(source.success ?? 0) / requests) * 100 : 0;
 }
 
+// /api/events 的真实事件条目：简短中文标题、7 类重分类与 Wikimedia 类别示意图
+interface FeedEvent {
+    id: number | string;
+    title?: string;
+    summary?: string;
+    category?: string | null;
+    image_url?: string | null;
+    risk_level?: string;
+    heat_score?: number;
+    article_count?: number;
+    last_seen_at?: string;
+    created_at?: string;
+}
+
+// 类别示意图加载失败时直接隐藏图片，不留破图占位
+function EventThumb({ src, alt }: { src?: string | null; alt: string }) {
+    const [failed, setFailed] = useState(false);
+    useEffect(() => { setFailed(false); }, [src]);
+    if (!src || failed) return null;
+    return (
+        <div className="feed-thumb">
+            <img src={src} alt={alt} loading="lazy" onError={() => setFailed(true)} />
+        </div>
+    );
+}
+
 function MiniField({ label, value }: { label: string; value: string }) {
     return (
         <div>
             <div className="mini-label">{label}</div>
             <div className="mini-value">{value}</div>
+        </div>
+    );
+}
+
+function OverviewCell({ label, value, hint }: { label: string; value: string; hint: string }) {
+    return (
+        <div className="overview-cell">
+            <div className="overview-label">{label}</div>
+            <div className="overview-value">{value}</div>
+            <div className="overview-hint">{hint}</div>
         </div>
     );
 }
@@ -148,7 +186,7 @@ export default function Dashboard() {
     const [crawlerStatus, setCrawlerStatus] = useState<CrawlerStatusResponse | null>(null);
     const [eventStats, setEventStats] = useState<any>(null);
     const [warningStats, setWarningStats] = useState<any>(null);
-    const [recentEvents, setRecentEvents] = useState<any[]>([]);
+    const [recentEvents, setRecentEvents] = useState<FeedEvent[]>([]);
     const [geoPoints, setGeoPoints] = useState<GeoPoint[]>([]);
     const [monitorStatus, setMonitorStatus] = useState<MonitorStatus | null>(null);
     const [metrics, setMetrics] = useState<CrawlerMetrics | null>(null);
@@ -156,15 +194,31 @@ export default function Dashboard() {
     const [triggerKw, setTriggerKw] = useState('');
     const [triggerPlatform, setTriggerPlatform] = useState('all');
     const [triggering, setTriggering] = useState(false);
+    // 高热事件出现时由数据流状态条把 30 秒刷新加速到实时间隔，回落后恢复
+    const [refreshMs, setRefreshMs] = useState(30_000);
+    const [streamMode, setStreamMode] = useState<StreamMode>('polling');
+    const inFlight = useRef(false);
 
-    const fetchData = async () => {
+    const handleModeChange = useCallback((mode: StreamMode, intervalSeconds: number) => {
+        setStreamMode(mode);
+        setRefreshMs(mode === 'realtime'
+            ? Math.min(5_000, Math.max(2_000, intervalSeconds * 1_000))
+            : 30_000);
+    }, []);
+
+    const fetchData = useCallback(async () => {
+        // 实时态 3 秒刷新时避免上一轮请求未结束就叠加下一轮
+        if (inFlight.current) return;
+        inFlight.current = true;
         try {
             const [sRes, cRes, eRes, wRes, eventsRes, geoRes, monitorRes, metricsRes] = await Promise.all([
                 api.getStats(),
                 api.getCrawlerStatus(),
                 apiClient.get('/api/events/statistics').catch(() => ({ data: { success: false } })),
                 apiClient.get('/api/warnings/statistics').catch(() => ({ data: { success: false } })),
-                apiClient.get('/api/events', { params: { skip: 0, limit: 5 } }).catch(() => ({ data: { success: false } })),
+                // 兼容 skip/limit 与 page/page_size 两种参数形态，返回均为 data.items
+                apiClient.get('/api/events', { params: { page: 1, page_size: 6, skip: 0, limit: 6 } })
+                    .catch(() => ({ data: { success: false } })),
                 apiClient.get('/api/analysis/geo').catch(() => ({ data: { success: false } })),
                 apiClient.get('/api/monitor/status').catch(() => ({ data: { success: false } })),
                 apiClient.get('/api/crawler/metrics').catch(() => ({ data: { success: false } })),
@@ -173,7 +227,9 @@ export default function Dashboard() {
             setCrawlerStatus(cRes.data);
             if (eRes.data.success) setEventStats(eRes.data.data);
             if (wRes.data.success) setWarningStats(wRes.data.data);
-            if (eventsRes.data.success) setRecentEvents(eventsRes.data.data.items);
+            if (eventsRes.data.success && Array.isArray(eventsRes.data.data?.items)) {
+                setRecentEvents(eventsRes.data.data.items as FeedEvent[]);
+            }
             setGeoPoints(geoRes.data.success && Array.isArray(geoRes.data.data?.points)
                 ? geoRes.data.data.points as GeoPoint[] : []);
             setMonitorStatus(monitorRes.data.success && monitorRes.data.data
@@ -183,11 +239,16 @@ export default function Dashboard() {
         } catch {
             // silently
         } finally {
+            inFlight.current = false;
             setLoading(false);
         }
-    };
+    }, []);
 
-    useEffect(() => { fetchData(); const t = setInterval(fetchData, 30_000); return () => clearInterval(t); }, []);
+    useEffect(() => {
+        fetchData();
+        const timer = setInterval(fetchData, refreshMs);
+        return () => clearInterval(timer);
+    }, [fetchData, refreshMs]);
 
     const handleTrigger = async () => {
         if (!triggerKw.trim()) return;
@@ -227,7 +288,10 @@ export default function Dashboard() {
                         <h1>灾害应急管理决策平台</h1>
                         <p>多源异构数据采集 · 智能可信度量化 · 地理叙事构建 · 分级响应决策</p>
                     </div>
-                    <span className="panel-subtitle">数据每 30 秒自动同步</span>
+                    <span className="panel-subtitle">
+                        {streamMode === 'realtime' && <span className="stream-live-dot" style={{ marginRight: 8, verticalAlign: 'middle' }} />}
+                        数据每 {refreshMs / 1_000} 秒自动同步{streamMode === 'realtime' ? ' · 实时态' : ''}
+                    </span>
                 </div>
 
                 {/* ── ① 顶部 KPI 条：核心指标紧凑横向排列 ── */}
@@ -240,11 +304,17 @@ export default function Dashboard() {
                     <KpiItem label="24小时新增" value={stats?.recent_24h ?? 0} hint="实时监测" tone="accent" />
                 </div>
 
-                {/* ── ②③ 主区：左侧大地图，右侧实时事件流 / 监控状态 / 数据源健康度 ── */}
+                {/* ── ② 数据流实时监控条：SSE 快照，高热超阈值自动转实时更新 ── */}
+                <div className="stream-slot">
+                    <StreamStatus onModeChange={handleModeChange} />
+                </div>
+
+                {/* ── ③ 主驾驶舱：左侧大幅态势地图，右侧实时事件流与监控状态 ── */}
                 <div className="cockpit-grid">
                     <div className="panel cockpit-main cockpit-map">
                         <div className="panel-header">
                             <h3 className="panel-title"><MapIcon size={16} strokeWidth={2} />全局态势地图</h3>
+                            <span className="map-layer-hint"><Layers size={13} strokeWidth={1.8} />图层切换：行政轮廓 / 卫星影像 / 地形晕渲（地图右上角控件）</span>
                             <button className="link-btn" onClick={() => navigate('/map')}>查看大图 →</button>
                         </div>
                         <div className="panel-body flush">
@@ -265,30 +335,36 @@ export default function Dashboard() {
                                 <button className="link-btn" onClick={() => navigate('/events')}>查看全部 →</button>
                             </div>
                             {recentEvents.length > 0 ? (
-                                <div className="feed-list">
-                                    {recentEvents.map((event: any) => {
-                                        const chip = riskChip(event.risk_level);
+                                <div className="feed-list event-feed-list">
+                                    {recentEvents.map((event) => {
+                                        const chip = riskChip(event.risk_level ?? '');
                                         return (
                                             <div
                                                 key={event.id}
-                                                className="feed-item"
+                                                className="feed-item feed-card"
                                                 onClick={() => navigate(`/events/${event.id}`)}
                                             >
-                                                <div className="feed-row">
-                                                    <span className="feed-title" title={event.title}>{event.title}</span>
-                                                    <span className="risk-chip" style={{ background: chip.background, color: chip.color }}>
-                                                        {chip.label}
-                                                    </span>
-                                                </div>
-                                                {event.summary && (
-                                                    <div className="feed-summary">
-                                                        {event.summary.length > 80 ? event.summary.substring(0, 80) + '…' : event.summary}
+                                                <EventThumb src={event.image_url} alt={event.category || '类别示意图'} />
+                                                <div className="feed-card-body">
+                                                    <div className="feed-row">
+                                                        <span className="feed-title" title={event.title}>{event.title || `事件 ${event.id}`}</span>
+                                                        <span className="risk-chip" style={{ background: chip.background, color: chip.color }}>
+                                                            {chip.label}
+                                                        </span>
                                                     </div>
-                                                )}
-                                                <div className="feed-meta">
-                                                    <span>文章 {event.article_count ?? 0}</span>
-                                                    <span>热度 {Number(event.heat_score ?? 0).toFixed(1)}</span>
-                                                    <span>{formatDateTimeInBeijing(event.last_seen_at || event.created_at)}</span>
+                                                    {event.summary && (
+                                                        <div className="feed-summary">
+                                                            {event.summary.length > 60 ? event.summary.substring(0, 60) + '…' : event.summary}
+                                                        </div>
+                                                    )}
+                                                    <div className="feed-card-tags">
+                                                        {event.category && <span className="category-chip">{event.category}</span>}
+                                                        <span>热度 {Number(event.heat_score ?? 0).toFixed(1)}</span>
+                                                        <span>文章 {Number(event.article_count ?? 0).toLocaleString()}</span>
+                                                    </div>
+                                                    <div className="feed-meta">
+                                                        <span>{formatDateTimeInBeijing(event.last_seen_at || event.created_at)}</span>
+                                                    </div>
                                                 </div>
                                             </div>
                                         );
@@ -356,8 +432,34 @@ export default function Dashboard() {
                     </div>
                 </div>
 
-                {/* ── ④ 2×2 图表栅格 ── */}
-                <div className="section-label">数据研判 · 分布与趋势</div>
+                {/* ── ④ 概览与图表栅格：真实接口计数 + 2×2 分布图 ── */}
+                <div className="section-label">态势概览 · 真实接口计数</div>
+                <div className="overview-grid">
+                    <OverviewCell
+                        label="源头覆盖"
+                        value={stats ? Object.keys(stats.platform_counts ?? {}).length.toLocaleString() : '—'}
+                        hint="/api/admin/stats 平台数"
+                    />
+                    <OverviewCell
+                        label="关键词话题"
+                        value={stats ? Object.keys(stats.keyword_counts ?? {}).length.toLocaleString() : '—'}
+                        hint="/api/admin/stats 关键词数"
+                    />
+                    <OverviewCell
+                        label="AI 通过率"
+                        value={stats && stats.total_articles > 0
+                            ? `${((stats.ai_passed / stats.total_articles) * 100).toFixed(1)}%`
+                            : '—'}
+                        hint="真实入库文章与 AI 通过量"
+                    />
+                    <OverviewCell
+                        label="24 小时新增"
+                        value={stats ? stats.recent_24h.toLocaleString() : '—'}
+                        hint="/api/admin/stats 近 24 小时"
+                    />
+                </div>
+
+                <div className="section-label">数据研判 · 分布与趋势图表栅格</div>
                 <div className="chart-grid">
                     {/* 风险等级分布 */}
                     <div className="panel">
@@ -477,8 +579,8 @@ export default function Dashboard() {
                     </div>
                 </div>
 
-                {/* ── ⑤ 底部数据源健康度明细 ── */}
-                <div className="section-label">数据源健康度 · 采集明细</div>
+                {/* ── ⑤ 真实采集指标表 ── */}
+                <div className="section-label">真实采集指标 · 数据源明细</div>
                 <div className="panel">
                     <div className="panel-header">
                         <h3 className="panel-title"><Database size={16} strokeWidth={2} />采集指标明细</h3>

@@ -12,6 +12,7 @@ from models.event import Event, EventArticle, EventTimeline, EventTag, EventEnti
 from services.event_cluster_service import EventClusterService
 from services.credibility_service import CredibilityService
 from services.event_service import EventService
+from services.event_summary_service import summarize
 from utils.datetime_utils import BEIJING_TZ, now_bjt
 from utils.geo_utils import GeoUtils
 from datetime import datetime, timedelta
@@ -280,10 +281,15 @@ class AutoEventService:
                     pass
         fallback_time = now_bjt()
 
+        # 规则层面的概括与重分类：短中文标题 / 摘要 / 固定 7 类 / 类别示意图
+        # （Wikimedia Commons 公开类别示意图，非事件现场照片）
+        brief = summarize(title=event_title, summary=summary, category=category)
+
         event = Event(
-            title=event_title,
-            summary=summary,
-            category=category,
+            title=brief["title"],
+            summary=brief["summary"],
+            category=brief["category"],
+            image_url=brief["image_url"],
             risk_level=risk_level,
             status=EventStatus.monitoring if auto_approve else EventStatus.new,
             first_seen_at=min(article_times) if article_times else fallback_time,

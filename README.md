@@ -117,6 +117,10 @@ Copy-Item .env.example .env
 | `OFFICIAL_SYNC_LIMIT` | 每轮官方源批量同步的条数上限（1..5000），默认 `2600` |
 | `OPINION_SYNC_LIMIT` | 每轮舆情源批量同步的条数上限（1..5000），默认 `1300` |
 | `AUTO_EVENT_LIMIT` | 自动事件归并参考的文章量级上限，默认 `1500` |
+| `STREAM_POLL_INTERVAL` | 数据流常规定时更新间隔（秒），默认 `30` |
+| `STREAM_REALTIME_INTERVAL` | 出现超阈值高热事件后的实时推送间隔（秒），默认 `3` |
+| `STREAM_HOT_THRESHOLD` | 触发实时模式的事件热度阈值，默认 `3500` |
+| `STREAM_HOT_WINDOW_MINUTES` | 高热事件的活跃窗口（分钟），窗口过后回到定时更新，默认 `15` |
 | `MONITOR_ENABLED` | 是否开启热点流量监控，默认开启 |
 | `MONITOR_INTERVAL_MINUTES` | 每隔多少分钟查看一次热榜，默认 `5` |
 | `MONITOR_HOT_THRESHOLD` | 热榜流量指数的触发门槛，默认 `10000` |
@@ -174,10 +178,10 @@ pnpm dev
 | 认证 | `POST /api/auth/login`、`POST /api/auth/register`、`POST /api/auth/refresh` |
 | 管理 | `GET /api/admin/users`、`PATCH /api/admin/users/{id}`、`DELETE /api/admin/users/{id}`、`GET /api/admin/stats` |
 | 文章 | `GET /api/articles/`、`GET /api/articles/{id}` |
-| 分析 | `GET /api/analysis/sentiment`、`GET /api/analysis/trend`、`GET /api/analysis/hotspots`、`GET /api/analysis/platform-comparison`、`GET /api/analysis/geo`、`GET /api/analysis/timeline` |
+| 分析 | `GET /api/analysis/sentiment`、`GET /api/analysis/trend`、`GET /api/analysis/hotspots`、`GET /api/analysis/platform-comparison`、`GET /api/analysis/geo`、`GET /api/analysis/timeline`、`GET /api/analysis/diffusion` |
 | 爬虫 | `POST /api/crawler/trigger`、`POST /api/crawler/batch`、`POST /api/crawler/public-sync`、`GET /api/crawler/pool`、`GET /api/crawler/metrics`、`GET /api/crawler/status`、`GET /api/crawler/jobs`、`GET /api/crawler/jobs/statistics` |
-| 监控 | `GET /api/monitor/status`、`GET /api/monitor/topics`、`POST /api/monitor/check`、`POST /api/monitor/start`、`POST /api/monitor/stop`、`PATCH /api/monitor/config` |
-| 事件 | `GET /api/events`、`GET /api/events/statistics`、`GET /api/events/{id}`、`GET /api/events/{id}/articles`、`GET /api/events/{id}/timeline` |
+| 监控 | `GET /api/monitor/status`、`GET /api/monitor/topics`、`POST /api/monitor/check`、`POST /api/monitor/start`、`POST /api/monitor/stop`、`PATCH /api/monitor/config`、`GET /api/monitor/stream`（SSE）、`GET /api/monitor/stream-status` |
+| 事件 | `GET /api/events`、`GET /api/events/statistics`、`GET /api/events/{id}`、`GET /api/events/{id}/articles`、`GET /api/events/{id}/timeline`、`POST /api/events/recategorize` |
 | 研判 | `POST /api/events/{id}/assess`、`POST /api/events/{id}/response-plan` |
 | 预警 | `GET /api/warnings/statistics`、`GET /api/warnings/records`、`GET /api/warnings/rules` |
 | 报告 | `POST /api/reports/generate`、`GET /api/reports/{id}/export` |
@@ -233,9 +237,13 @@ pnpm build
 
 **事件范围与数据真实性**：事件不再局限于灾害类，也覆盖舆情类事件（HN 讨论、GDELT 新闻、新浪要闻等真实公开内容），用本地相关性规则标注后入库并参与事件归并，从而把文章数与事件数提升到千级量级。全部条数都来自真实公开接口的真实响应，系统不注入任何演示/合成数据充量级；接口限流、空响应或解析失败都如实记入 `errors`，可在 `GET /api/crawler/metrics` 中查看真实产出与瓶颈。
 
+**规则概括、重分类与配图**：多语言长标题由 `services/event_summary_service.py` 的确定性规则概括成 ≤24 字中文短标题、≤60 字中文摘要，并重分类到「地震灾害 / 气象灾害 / 山火 / 火山 / 地质灾害 / 舆情热点 / 其他」7 类；事件带 `image_url`，映射到 Wikimedia Commons 上实测可访问的真实类别示意图（地震、山火、火山、洪水、报刊），便于快速判断事件类型，示意图不等于现场照片。新建事件在生成时即套用该规则，存量事件可用 `POST /api/events/recategorize` 幂等重跑。
+
+**自适应数据流监控**：`GET /api/monitor/stream` 为 SSE 实时通道（需 Bearer 鉴权），默认每 30 秒推送一次真实快照（文章/事件总数、新增量、类别分布、高热事件、真实采集指标）；当最近 15 分钟内出现热度 ≥ `STREAM_HOT_THRESHOLD` 的事件时，推送间隔自动切到 3 秒的实时模式，活跃窗口过后回到定时更新；前端流式不可用时降级到 `GET /api/monitor/stream-status` 轮询，并在实时模式下同步提高页面刷新频率。
+
 ## 界面布局
 
-采用「左侧主导航 + 精简顶部栏」的全局框架：顶部只放品牌、运行状态与用户信息，全部 12 个页面入口集中在左侧栏——上方 5 个一级入口（首页/态势/事件/报告/分析），下方按「研判工具 / 数据与处置 / 系统管理」三组折叠合并，默认只展开当前页面所属分组，避免平铺十几个链接；侧栏可一键收起为 64px 图标轨，窄屏强制图标轨、点击展开为覆盖式侧栏，保证任何宽度下都能到达所有页面。系统首页按驾驶舱重排——顶部 KPI 条、左侧大幅全局态势地图、右侧实时事件流与热点监控状态、下方 2×2 图表栅格、底部数据源健康度。地图页同步改为紧凑 KPI 条加「地图 + 事件清单」栅格，并在下方加入「态势动态推演」：参考天气预报降水云的播报方式，用 `GET /api/analysis/timeline?hours=168&buckets=24` 把真实事件按时间分桶，播放/暂停、时间轴拖动与 1x/2x/4x 倍速控制下，云团按相邻桶做淡入淡出、位移与扩散插值。云团只落在真实经纬度（中文省市字典或官方速报正文的「经纬度」字段）上，没有坐标的事件只计入数量，不编造位置；接口不可用时降级为「暂无推演数据」空态。全部使用 CSS Grid/Flex 与现有黑白灰加蓝色强调的视觉体系，在 1200/900/640px 断点下自适应，不新增页面与依赖。
+采用「左侧主导航 + 精简顶部栏」的全局框架：顶部只放品牌、运行状态与用户信息，全部 12 个页面入口集中在左侧栏——上方 5 个一级入口（首页/态势/事件/报告/分析），下方按「研判工具 / 数据与处置 / 系统管理」三组折叠合并，默认只展开当前页面所属分组，避免平铺十几个链接；侧栏可一键收起为 64px 图标轨，窄屏强制图标轨、点击展开为覆盖式侧栏，保证任何宽度下都能到达所有页面。迭代后的排版：首页为「KPI 条 → 数据流实时监控条 → 主驾驶舱（左侧大幅态势地图 / 右侧带真实类别示意图的实时事件流与监控状态）→ 概览与 2×2 图表栅格 → 底部真实采集指标表」；态势页为「KPI 条 → 数据流实时监控条 → 地图 + 事件清单栅格 → 态势动态推演」。数据流条用 SSE 展示定时/实时模式、推送间隔、阈值、新增文章/事件、可点击的高热事件与类别分布，流式不可用自动降级轮询；实时模式下页面刷新间隔同步提速。地图内置「行政轮廓 / 卫星影像 / 地形晕渲」切换（Esri 公开瓦片，按现有墨卡托投影对齐，瓦片失败自动回退轮廓）。事件标题经规则概括成 ≤24 字中文并归入 7 类，配 Wikimedia Commons 的真实类别示意图。「态势动态推演」推演的是**某个事件的扩散过程**，而非降雨：用 `GET /api/analysis/diffusion` 取该事件同类真实信号的时间切片、真实经纬度落点与球面距离，从起点逐步向外画出扩散轨迹与扩散环，支持事件选择、播放/暂停、时间轴与倍速；只绘制接口返回的真实坐标，无落点时显示「暂无扩散数据」空态。全部使用 CSS Grid/Flex 与现有黑白灰加蓝色强调的视觉体系，在 1200/900/640px 断点下自适应，不新增页面与依赖。
 
 ## 术语小词典
 

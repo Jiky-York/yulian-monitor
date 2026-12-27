@@ -376,3 +376,214 @@ async def get_event_timeline(
             "located": located, "point_cap": point_cap,
         },
     }
+
+
+_DIFFUSION_WORDS = (
+    "地震", "速报", "震级", "余震", "山火", "火山", "暴雨", "风暴", "海冰", "灾情",
+    "舆情", "热议", "关注", "讨论", "洪水", "内涝", "台风", "滑坡", "泥石流", "预警",
+)
+
+
+@router.get("/diffusion")
+async def get_event_diffusion(
+    event_id: int = Query(None),
+    steps: int = Query(12, ge=2, le=36),
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    """事件扩散推演：以某个真实事件为起点，按时间切片回放同类真实信号的地理扩散。
+
+    起点经纬度来自该事件关联文章正文里的真实「经纬度」字段（或标题/摘要里的中文省市），
+    每一步的落点都是同类真实事件及其真实坐标与真实时间，距离由球面公式计算；
+    没有真实落点时不构造扩散路径。
+    """
+    import math
+    import re
+    from datetime import datetime, timezone
+    from models.event import Event, EventArticle
+    from utils.geo_utils import GeoUtils
+
+    provinces = getattr(GeoUtils, "PROVINCE_COORDINATES", {}) or {}
+    locations = getattr(GeoUtils, "IP_LOCATION_MAP", {}) or {}
+    coord_re = re.compile(r"经纬度\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)")
+
+    def aware(value):
+        if value is None:
+            return None
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+    def nearest_province(lng, lat):
+        if not (70 <= lng <= 140 and 15 <= lat <= 56):
+            return "境外落点"
+        best, distance = "", 10 ** 9
+        for name, coord in provinces.items():
+            try:
+                d = (float(coord[0]) - lng) ** 2 + (float(coord[1]) - lat) ** 2
+            except (TypeError, ValueError, IndexError):
+                continue
+            if d < distance:
+                best, distance = name, d
+        return best if distance <= 36 else "境外落点"
+
+    def haversine(lng1, lat1, lng2, lat2):
+        radius = 6371.0
+        p1, p2 = math.radians(lat1), math.radians(lat2)
+        dp, dl = p2 - p1, math.radians(lng2 - lng1)
+        a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+        return round(2 * radius * math.asin(min(1.0, math.sqrt(a))), 1)
+
+    candidates = (await db.execute(
+        select(Event).order_by(desc(Event.heat_score), desc(Event.id)).limit(60)
+    )).scalars().all()
+    target = None
+    if event_id is not None:
+        target = (await db.execute(select(Event).where(Event.id == event_id))).scalar_one_or_none()
+        if target is not None and all(e.id != target.id for e in candidates):
+            candidates = [target] + list(candidates)[:19]
+    if target is None:
+        target = candidates[0] if candidates else None
+
+    empty = {
+        "success": True,
+        "data": {"event": None, "steps": [], "events": [], "total_points": 0,
+                 "total_provinces": 0, "range": {"start": "", "end": ""}},
+    }
+    if target is None:
+        return empty
+
+    # 所有事件关联文章的真实经纬度，一次 join 取出（避免逐事件查询）
+    coords: Dict[int, tuple] = {}
+    try:
+        rows = await db.execute(
+            select(EventArticle.event_id, Article.content)
+            .join(Article, Article.id == EventArticle.article_id).limit(20000)
+        )
+        for eid, content in rows.all():
+            if eid in coords or not content:
+                continue
+            found = coord_re.search(str(content))
+            if found:
+                try:
+                    coords[int(eid)] = (float(found.group(1)), float(found.group(2)))
+                except (TypeError, ValueError):
+                    continue
+    except Exception:
+        pass
+
+    # 选择器与默认起点都要覆盖「带真实落点」的事件，而不是只有高热舆情话题
+    if coords:
+        sample_ids = list(coords.keys())[:40]
+        try:
+            located_events = (await db.execute(
+                select(Event).where(Event.id.in_(sample_ids))
+            )).scalars().all()
+            known = {e.id for e in candidates}
+            candidates = list(candidates) + [e for e in located_events if e.id not in known]
+        except Exception:
+            pass
+
+    # 未指定事件时，优先选一个带真实经纬度落点的事件作为扩散起点
+    if event_id is None and target is not None and target.id not in coords:
+        target = next((e for e in candidates if e.id in coords), target)
+
+    origin = coords.get(target.id)
+    origin_province = ""
+    if origin is None:
+        text = f"{target.title or ''} {target.summary or ''}"
+        for name, coord in locations.items():
+            if name and name in text:
+                try:
+                    origin = (float(coord[0]), float(coord[1]))
+                    origin_province = name
+                except (TypeError, ValueError, IndexError):
+                    origin = None
+                break
+    else:
+        origin_province = nearest_province(origin[0], origin[1])
+
+    origin_time = aware(target.first_seen_at) or now_bjt()
+    related = (await db.execute(
+        select(Event).where(
+            Event.category == target.category,
+            Event.first_seen_at >= origin_time - timedelta(hours=1),
+        ).order_by(Event.first_seen_at).limit(5000)
+    )).scalars().all()
+
+    points = []
+    for event in related:
+        position = coords.get(event.id)
+        timestamp = aware(event.first_seen_at)
+        if position is None or timestamp is None:
+            continue
+        lng, lat = position
+        if not (-180 <= lng <= 180 and -90 <= lat <= 90):
+            continue
+        points.append({
+            "id": event.id,
+            "title": event.title,
+            "lat": lat, "lng": lng,
+            "province": nearest_province(lng, lat),
+            "heat_score": float(event.heat_score or 0),
+            "time": timestamp.isoformat(),
+            "distance_km": haversine(origin[0], origin[1], lng, lat) if origin else 0.0,
+            "_ts": timestamp,
+        })
+
+    keywords = [word for word in _DIFFUSION_WORDS
+                if word in f"{target.title or ''} {target.summary or ''} {target.category or ''}"]
+    out = []
+    if points:
+        start = min(p["_ts"] for p in points)
+        end = max(p["_ts"] for p in points)
+        span = (end - start) or timedelta(minutes=1)
+        for index in range(steps):
+            left = start + span * index / steps
+            right = start + span * (index + 1) / steps
+            bucket = [p for p in points if left <= p["_ts"] < right] if index < steps - 1 \
+                else [p for p in points if left <= p["_ts"] <= right]
+            clean = [{k: v for k, v in p.items() if k != "_ts"} for p in bucket[:40]]
+            out.append({
+                "index": index,
+                "start": left.isoformat(), "end": right.isoformat(),
+                "label": left.strftime("%m-%d %H时"),
+                "count": len(bucket), "points": clean,
+                "max_distance_km": max((p["distance_km"] for p in bucket), default=0.0),
+                "keywords": keywords,
+            })
+        time_range = {"start": start.isoformat(), "end": end.isoformat()}
+    else:
+        time_range = {"start": "", "end": ""}
+
+    selector = list(candidates[:12])
+    for event in candidates:
+        if event.id in coords and all(e.id != event.id for e in selector):
+            selector.append(event)
+        if len(selector) >= 20:
+            break
+    visible = [{
+        "id": e.id, "title": e.title, "category": e.category,
+        "heat_score": float(e.heat_score or 0),
+        "province": nearest_province(*coords[e.id]) if e.id in coords else "",
+    } for e in selector]
+
+    return {
+        "success": True,
+        "data": {
+            "event": {
+                "id": target.id, "title": target.title,
+                "category": target.category,
+                "heat_score": float(target.heat_score or 0),
+                "origin": {
+                    "lng": origin[0] if origin else None,
+                    "lat": origin[1] if origin else None,
+                    "province": origin_province,
+                },
+                "time": origin_time.isoformat(),
+            },
+            "steps": out,
+            "events": visible,
+            "total_points": len(points),
+            "total_provinces": len({p["province"] for p in points if p["province"] != "境外落点"}),
+            "range": time_range,
+        },
+    }

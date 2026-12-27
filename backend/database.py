@@ -48,15 +48,17 @@ async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
-    # ── 幂等迁移：六维可信度字段（失败只告警，不阻断启动） ──────────────
+    # ── 幂等迁移：按序执行 migrations/add_*.sql（失败只告警，不阻断启动） ──
+    # 含原有的六维可信度字段 add_credibility_v6.sql，以及事件配图 add_event_image.sql
     try:
         from pathlib import Path
         from sqlalchemy import text
 
-        migration_file = Path(__file__).with_name("migrations") / "add_credibility_v6.sql"
-        if not migration_file.exists():
-            _log.warning("未找到幂等迁移脚本 %s，跳过", migration_file)
-        else:
+        migration_dir = Path(__file__).with_name("migrations")
+        migration_files = sorted(migration_dir.glob("add_*.sql"))
+        if not migration_files:
+            _log.warning("未找到幂等迁移脚本 %s/add_*.sql，跳过", migration_dir)
+        for migration_file in migration_files:
             # 去掉整行注释后按分号拆分；ADD COLUMN IF NOT EXISTS 与
             # COMMENT ON COLUMN 重复执行均安全
             sql_lines = [
@@ -74,9 +76,9 @@ async def init_db():
                         await conn.execute(text(sql))
                 except Exception as exc:
                     _log.warning("幂等迁移语句执行失败，已跳过: %s (%s)", sql[:80], exc)
-            _log.info("可信度 v6 幂等迁移已执行")
+            _log.info("幂等迁移已执行: %s", migration_file.name)
     except Exception as exc:
-        _log.warning("可信度 v6 幂等迁移失败，不影响启动: %s", exc)
+        _log.warning("幂等迁移失败，不影响启动: %s", exc)
 
     # ── Seed admin ──────────────────────────────────────────────────────
     cfg = settings
