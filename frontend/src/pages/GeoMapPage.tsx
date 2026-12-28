@@ -201,7 +201,7 @@ export default function GeoMapPage() {
                     <KpiItem label="地理标注事件" value={summary.total} hint={scanHint} tone="accent" />
                     <KpiItem label="中国境内落点" value={summary.domestic} hint={provinceText} />
                     <KpiItem label="境外落点" value={summary.overseas} hint="官方速报正文真实经纬度" />
-                    <KpiItem label="高风险事件" value={summary.high_risk} hint="重大与高风险合计" tone="alert" />
+                    <KpiItem label="高风险落点" value={summary.high_risk} hint="本视图落点中重大与高风险合计" tone="alert" />
                 </div>
 
                 {/* ── 常驻口径说明：解释 0 与「已扫描 / 全库」的关系 ── */}
