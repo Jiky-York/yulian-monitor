@@ -362,7 +362,7 @@ export default function Dashboard() {
                     <div className="panel cockpit-main cockpit-map">
                         <div className="panel-header">
                             <h3 className="panel-title"><MapIcon size={16} strokeWidth={2} />全局态势地图</h3>
-                            <span className="map-layer-hint"><Layers size={13} strokeWidth={1.8} />视图 / 图层切换：地图右上角控件（全球视图暂用轮廓底图）</span>
+                            <span className="map-layer-hint"><Layers size={13} strokeWidth={1.8} />视图 / 图层切换：地图右上角控件；右侧按钮或 Ctrl/⌘ + 滚轮缩放</span>
                             <button className="link-btn" onClick={() => navigate('/map')}>查看大图 →</button>
                         </div>
                         <div className="geo-caliber geo-map-caliber">

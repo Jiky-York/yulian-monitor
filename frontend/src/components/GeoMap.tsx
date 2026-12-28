@@ -1,4 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent } from 'react';
 import { MapPin } from 'lucide-react';
 import chinaGeoText from '../assets/china.geo.json?raw';
 // 真实 Natural Earth 1:110m 陆地轮廓（world-atlas land-110m 解码后精简到两位小数）
@@ -142,11 +143,13 @@ function degreeLabel(value: number, axis: 'lng' | 'lat') {
     return `${Math.abs(value)}°${suffix}`;
 }
 
-// ── 真实瓦片底图：Web Mercator 世界像素与 projectMain 精确对齐 ──────
-// ArcGIS 公开服务无需 API key，z=4 即可覆盖 MAIN_BOUNDS 且瓦片数量最少
-const TILE_Z = 4;
+// ── 真实瓦片底图：Web Mercator 世界像素与当前投影精确对齐 ──────────
+// ArcGIS 公开服务无需 API key；全球视图用更低层级，缩放时按视图大小提升层级
 const TILE_SIZE = 256;
-const TILE_WORLD = TILE_SIZE * 2 ** TILE_Z;
+const TILE_BASE_Z: Record<MapScope, number> = { china: 4, global: 2 };
+const MAX_TILE_Z = 6;
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 6;
 type TileLayer = Exclude<MapLayer, 'outline'>;
 
 const TILE_SERVICES: Record<TileLayer, string> = {
@@ -154,34 +157,46 @@ const TILE_SERVICES: Record<TileLayer, string> = {
     terrain: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Shaded_Relief/MapServer/tile',
 };
 
-// 世界像素 (X,Y) → SVG (tx + X*s, ty + Y*s)，s = 2π·scale/W
-const TILE_S = 2 * Math.PI * projectMain.scale / TILE_WORLD;
-const TILE_TX = projectMain.offX - ((MAIN_BOUNDS.minLng + 180) / 360 * TILE_WORLD) * TILE_S;
-const TILE_TY = projectMain.offY + (mercatorY(MAIN_BOUNDS.maxLat) - Math.PI / 2) * projectMain.scale;
-
 interface MapTile { key: string; href: string; x: number; y: number }
+interface TileSpec { s: number; tx: number; ty: number; tiles: MapTile[] }
+interface ViewState { k: number; tx: number; ty: number }
 
-function buildTiles(service: string): MapTile[] {
-    const maxIndex = 2 ** TILE_Z - 1;
-    const worldX = (svgX: number) => (svgX - TILE_TX) / TILE_S;
-    const worldY = (svgY: number) => (svgY - TILE_TY) / TILE_S;
-    const fromX = Math.max(0, Math.floor(worldX(0) / TILE_SIZE));
-    const toX = Math.min(maxIndex, Math.floor(worldX(WIDTH) / TILE_SIZE));
-    const fromY = Math.max(0, Math.floor(worldY(0) / TILE_SIZE));
-    const toY = Math.min(maxIndex, Math.floor(worldY(HEIGHT) / TILE_SIZE));
+// 世界像素 Y = (π - mercatorY(lat)) / 2π · W，注意归一化用的是 π 而非 π/2；
+// 早期版本用了 π/2，瓦片整体错开 4 个 z=4 瓦片带（中国轮廓下显示的是北极影像）。
+function buildTileLayer(service: string, project: Projector, viewBounds: Bounds,
+                         z: number, visible: Box): TileSpec {
+    const world = TILE_SIZE * 2 ** z;
+    const s = 2 * Math.PI * project.scale / world;
+    const tx = project.offX - ((viewBounds.minLng + 180) / 360 * world) * s;
+    const ty = project.offY + (mercatorY(viewBounds.maxLat) - Math.PI) * project.scale;
+    const maxIndex = 2 ** z - 1;
+    const clamp = (value: number) => Math.max(0, Math.min(maxIndex, value));
+    const fromX = clamp(Math.floor((visible.x - tx) / s / TILE_SIZE));
+    const toX = clamp(Math.floor((visible.x + visible.w - tx) / s / TILE_SIZE));
+    const fromY = clamp(Math.floor((visible.y - ty) / s / TILE_SIZE));
+    const toY = clamp(Math.floor((visible.y + visible.h - ty) / s / TILE_SIZE));
     const tiles: MapTile[] = [];
     for (let y = fromY; y <= toY; y++) {
         for (let x = fromX; x <= toX; x++) {
-            tiles.push({ key: `${x}/${y}`, href: `${service}/${TILE_Z}/${y}/${x}`, x, y });
+            tiles.push({
+                key: `${z}/${x}/${y}`,
+                href: `${service}/${z}/${y}/${x}`,
+                x: x * TILE_SIZE,
+                y: y * TILE_SIZE,
+            });
         }
     }
-    return tiles;
+    return { s, tx, ty, tiles };
 }
 
-const TILES: Record<TileLayer, MapTile[]> = {
-    satellite: buildTiles(TILE_SERVICES.satellite),
-    terrain: buildTiles(TILE_SERVICES.terrain),
-};
+// 缩放/平移后内容始终覆盖画布，避免拖出空白边界
+function clampView(next: ViewState): ViewState {
+    return {
+        k: next.k,
+        tx: Math.max(WIDTH * (1 - next.k), Math.min(0, next.tx)),
+        ty: Math.max(HEIGHT * (1 - next.k), Math.min(0, next.ty)),
+    };
+}
 const provincePathSet = (project: Projector) => geo.features
     .filter((feature) => !!feature.properties.name)
     .map((feature) => ({ name: feature.properties.name, d: buildPath(ringsOf(feature), project) }));
@@ -227,21 +242,50 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
     const [wrapWidth, setWrapWidth] = useState(WIDTH);
     const [layer, setLayer] = useState<MapLayer>(layerProp);
     const [viewScope, setViewScope] = useState<MapScope>(scopeProp);
+    const [view, setView] = useState<ViewState>({ k: 1, tx: 0, ty: 0 });
+    const [panning, setPanning] = useState(false);
     const [failedTiles, setFailedTiles] = useState<Set<string>>(() => new Set());
+    const dragRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
+    const draggedRef = useRef(false);
     const clipId = `geo-main-clip-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
     const isGlobal = viewScope === 'global';
     // 当前视图的投影范围与投影器：圆点与省界统一按它换算
     const bounds = isGlobal ? GLOBAL_BOUNDS : MAIN_BOUNDS;
     const project = isGlobal ? projectGlobal : projectMain;
     const currentProvincePaths = isGlobal ? provincePathsGlobal : provincePaths;
-    // 全球视图只用行政轮廓底图，但保留 layer 状态，切回中国视图即恢复原图层
-    const effectiveLayer: MapLayer = isGlobal ? 'outline' : layer;
 
     // 外部 prop 作为初始/同步值，控件本身始终可独立切换
     useEffect(() => setLayer(layerProp), [layerProp]);
     useEffect(() => setViewScope(scopeProp), [scopeProp]);
-    // 切换图层或视图时清空失败记录，让瓦片重新尝试一次（不循环重试）
-    useEffect(() => setFailedTiles(new Set()), [layer, viewScope]);
+    // 切换视图时重置缩放，避免中国/全球视图继承彼此的平移位置
+    useEffect(() => setView({ k: 1, tx: 0, ty: 0 }), [viewScope]);
+
+    // 以指定画布锚点为中心缩放：锚点下的地理坐标在缩放前后保持不动
+    const zoomBy = useCallback((factor: number, sx: number, sy: number) => {
+        setView((prev) => {
+            const k = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, prev.k * factor));
+            const cx = (sx - prev.tx) / prev.k;
+            const cy = (sy - prev.ty) / prev.k;
+            return clampView({ k, tx: sx - k * cx, ty: sy - k * cy });
+        });
+    }, []);
+
+    // 原生非被动监听才能 preventDefault，避免滚轮同时滚动整页
+    useEffect(() => {
+        const el = frameRef.current;
+        if (!el) return;
+        const onWheel = (event: WheelEvent) => {
+            // 地图嵌在长页面中，只有 Ctrl/⌘ + 滚轮才缩放，普通滚轮仍滚动页面
+            if (!event.deltaY || (!event.ctrlKey && !event.metaKey)) return;
+            event.preventDefault();
+            const rect = el.getBoundingClientRect();
+            const sx = (event.clientX - rect.left) / (rect.width / WIDTH);
+            const sy = (event.clientY - rect.top) / (rect.height / HEIGHT);
+            zoomBy(event.deltaY < 0 ? 1.22 : 1 / 1.22, sx, sy);
+        };
+        el.addEventListener('wheel', onWheel, { passive: false });
+        return () => el.removeEventListener('wheel', onWheel);
+    }, [zoomBy]);
 
     // 跟随容器宽度变化，保证悬浮卡与图例始终贴合等比缩放后的地图
     useEffect(() => {
@@ -302,17 +346,55 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
     const tooltipLeft = hover ? Math.min(Math.max(hover.x + 14, 8), Math.max(8, drawingW - 236)) : 0;
     const tooltipTop = hover ? Math.min(Math.max(hover.y - 96, 8), Math.max(8, drawingH - 110)) : 0;
 
-    // 全球投影与 z=4 的 Esri 瓦片不对齐，全球视图强制使用轮廓底图
-    const tileLayer: TileLayer | null = isGlobal || layer === 'outline' ? null : layer;
+    // 瓦片图层与层级随视图、投影器和缩放联动，中国/全球视图均可使用影像与晕渲
+    const tileLayer: TileLayer | null = layer === 'outline' ? null : layer;
+    const tileZoom = Math.min(MAX_TILE_Z, TILE_BASE_Z[viewScope] + Math.floor(Math.log2(view.k)));
+    // 内容整体缩放后，圆点与线宽反向缩放，放大时只增加地理细节、不放大标记
+    const strokeScale = 1 / view.k;
+    // 当前可见的内容坐标范围，只请求覆盖视口的瓦片
+    const x0 = Math.max(0, -view.tx / view.k);
+    const y0 = Math.max(0, -view.ty / view.k);
+    const x1 = Math.min(WIDTH, (WIDTH - view.tx) / view.k);
+    const y1 = Math.min(HEIGHT, (HEIGHT - view.ty) / view.k);
+    const tileSpec = tileLayer
+        ? buildTileLayer(TILE_SERVICES[tileLayer], project, bounds, tileZoom,
+            { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) })
+        : null;
     // 瓦片全部不可用时回退到轮廓配色，保证省界在任何网络条件下都清晰可见
-    const tileFallback = tileLayer !== null && failedTiles.size >= TILES[tileLayer].length;
-    const tileStrokes = tileLayer !== null && !tileFallback;
+    const tileFallback = !!tileSpec && tileSpec.tiles.length > 0 && failedTiles.size >= tileSpec.tiles.length;
+    const tileStrokes = !!tileSpec && !tileFallback;
+    // 切换图层/视图/瓦片层级时清空失败记录，让瓦片重新尝试一次（不循环重试）
+    useEffect(() => setFailedTiles(new Set()), [layer, viewScope, tileZoom]);
     const hideTile = (key: string) => setFailedTiles((prev) => {
         if (prev.has(key)) return prev;
         const next = new Set(prev);
         next.add(key);
         return next;
     });
+
+    const handlePointerDown = (event: ReactPointerEvent<SVGSVGElement>) => {
+        if (view.k <= 1 || event.button !== 0) return;
+        dragRef.current = { x: event.clientX, y: event.clientY, tx: view.tx, ty: view.ty };
+        draggedRef.current = false;
+        setPanning(true);
+        try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* 合成事件无活动指针时忽略 */ }
+    };
+    const handlePointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
+        const drag = dragRef.current;
+        if (!drag) return;
+        if (Math.abs(event.clientX - drag.x) + Math.abs(event.clientY - drag.y) > 3) draggedRef.current = true;
+        const dx = (event.clientX - drag.x) / drawingScale;
+        const dy = (event.clientY - drag.y) / drawingScale;
+        setView((prev) => clampView({ k: prev.k, tx: drag.tx + dx, ty: drag.ty + dy }));
+    };
+    const handlePointerUp = (event: ReactPointerEvent<SVGSVGElement>) => {
+        if (!dragRef.current) return;
+        dragRef.current = null;
+        setPanning(false);
+        try {
+            if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+        } catch { /* 同上 */ }
+    };
 
     return (
         <div ref={wrapRef} style={{ position: 'relative', width: '100%', height: drawingH, background: tileLayer ? '#E8EDF2' : '#FCFDFE', overflow: 'hidden' }}>
@@ -322,25 +404,31 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                 width="100%"
                 height="100%"
                 preserveAspectRatio="xMidYMid meet"
-                style={{ display: 'block' }}
+                style={{ display: 'block', cursor: view.k > 1 ? (panning ? 'grabbing' : 'grab') : 'default', touchAction: 'none' }}
                 onMouseLeave={() => setHover(null)}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={handlePointerUp}
+                onPointerCancel={handlePointerUp}
             >
                 {/* 画布裁剪：瓦片层与事件散点共用，任何视图都不会溢出画布 */}
                 <defs>
                     <clipPath id={clipId}><rect x={0} y={0} width={WIDTH} height={HEIGHT} /></clipPath>
                 </defs>
-                {/* 瓦片层：仅中国视图启用，背景之上、省界之下，失败瓦片逐个隐藏 */}
-                {tileLayer && (
+                {/* 底图、轮廓与散点共用同一缩放/平移变换，保证任何倍率下都精确对齐 */}
+                <g transform={`translate(${view.tx} ${view.ty}) scale(${view.k})`}>
+                {/* 瓦片层：背景之上、省界之下，失败瓦片逐个隐藏 */}
+                {tileSpec && tileSpec.tiles.length > 0 && (
                     <g clipPath={`url(#${clipId})`}>
-                        <g transform={`translate(${TILE_TX} ${TILE_TY}) scale(${TILE_S})`}>
-                            {TILES[tileLayer]
+                        <g transform={`translate(${tileSpec.tx} ${tileSpec.ty}) scale(${tileSpec.s})`}>
+                            {tileSpec.tiles
                                 .filter((tile) => !failedTiles.has(tile.key))
                                 .map((tile) => (
                                     <image
                                         key={tile.key}
                                         href={tile.href}
-                                        x={tile.x * TILE_SIZE}
-                                        y={tile.y * TILE_SIZE}
+                                        x={tile.x}
+                                        y={tile.y}
                                         width={TILE_SIZE}
                                         height={TILE_SIZE}
                                         onError={() => hideTile(tile.key)}
@@ -358,9 +446,9 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                             const [x2, y2] = projectGlobal(lng, GLOBAL_BOUNDS.maxLat);
                             return (
                                 <g key={`global-lng-${lng}`}>
-                                    <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="#E8EDF2" strokeWidth={0.8} strokeDasharray="4 6" />
+                                    <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={tileStrokes ? 'rgba(255,255,255,0.30)' : '#E8EDF2'} strokeWidth={0.8 * strokeScale} strokeDasharray="4 6" />
                                     {lng > GLOBAL_BOUNDS.minLng && lng < GLOBAL_BOUNDS.maxLng && (
-                                        <text x={x1} y={HEIGHT - 6} textAnchor="middle" fontSize={9} fill="#9CA3AF">{degreeLabel(lng, 'lng')}</text>
+                                        <text x={x1} y={HEIGHT - 6} textAnchor="middle" fontSize={9} fill={tileStrokes ? 'rgba(255,255,255,0.85)' : '#9CA3AF'}>{degreeLabel(lng, 'lng')}</text>
                                     )}
                                 </g>
                             );
@@ -370,8 +458,8 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                             const [x2, y2] = projectGlobal(GLOBAL_BOUNDS.maxLng, lat);
                             return (
                                 <g key={`global-lat-${lat}`}>
-                                    <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="#E8EDF2" strokeWidth={0.8} strokeDasharray="4 6" />
-                                    <text x={6} y={y1 - 4} fontSize={9} fill="#9CA3AF">{degreeLabel(lat, 'lat')}</text>
+                                    <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={tileStrokes ? 'rgba(255,255,255,0.30)' : '#E8EDF2'} strokeWidth={0.8 * strokeScale} strokeDasharray="4 6" />
+                                    <text x={6} y={y1 - 4} fontSize={9} fill={tileStrokes ? 'rgba(255,255,255,0.85)' : '#9CA3AF'}>{degreeLabel(lat, 'lat')}</text>
                                 </g>
                             );
                         })}
@@ -381,12 +469,12 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                         {[80, 90, 100, 110, 120, 130].map((lng) => {
                             const [x1, y1] = project(lng, MAIN_BOUNDS.minLat);
                             const [x2, y2] = project(lng, MAIN_BOUNDS.maxLat);
-                            return <line key={`lng-${lng}`} x1={x1} y1={y1} x2={x2} y2={y2} stroke="#F3F4F6" strokeWidth={0.8} strokeDasharray="4 6" />;
+                            return <line key={`lng-${lng}`} x1={x1} y1={y1} x2={x2} y2={y2} stroke={tileStrokes ? 'rgba(255,255,255,0.24)' : '#F3F4F6'} strokeWidth={0.8 * strokeScale} strokeDasharray="4 6" />;
                         })}
                         {[20, 30, 40, 50].map((lat) => {
                             const [x1, y1] = project(MAIN_BOUNDS.minLng, lat);
                             const [x2, y2] = project(MAIN_BOUNDS.maxLng, lat);
-                            return <line key={`lat-${lat}`} x1={x1} y1={y1} x2={x2} y2={y2} stroke="#F3F4F6" strokeWidth={0.8} strokeDasharray="4 6" />;
+                            return <line key={`lat-${lat}`} x1={x1} y1={y1} x2={x2} y2={y2} stroke={tileStrokes ? 'rgba(255,255,255,0.24)' : '#F3F4F6'} strokeWidth={0.8 * strokeScale} strokeDasharray="4 6" />;
                         })}
                     </>
                 )}
@@ -395,9 +483,9 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                 {isGlobal && (
                     <path
                         d={worldLandPath}
-                        fill="#EDF1F5"
-                        stroke="#CBD5E1"
-                        strokeWidth={0.8}
+                        fill={tileStrokes ? 'none' : '#EDF1F5'}
+                        stroke={tileStrokes ? 'rgba(255,255,255,0.45)' : '#CBD5E1'}
+                        strokeWidth={0.8 * strokeScale}
                         fillRule="evenodd"
                         pointerEvents="none"
                         clipPath={`url(#${clipId})`}
@@ -413,7 +501,7 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                             ? (highlighted.has(province.name) ? 'rgba(255,255,255,0.20)' : 'rgba(255,255,255,0.03)')
                             : (highlighted.has(province.name) ? '#CBD5E1' : (isGlobal ? '#DDE6EF' : '#F3F4F6'))}
                         stroke={tileStrokes ? 'rgba(255,255,255,0.80)' : (isGlobal ? '#94A3B8' : '#CBD5E1')}
-                        strokeWidth={tileStrokes ? 0.9 : 0.8}
+                        strokeWidth={(tileStrokes ? 0.9 : 0.8) * strokeScale}
                     >
                         <title>{province.name}</title>
                     </path>
@@ -424,7 +512,7 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                     <g>
                         <rect x={INSET_BOX.x} y={INSET_BOX.y} width={INSET_BOX.w} height={INSET_BOX.h} fill="#FFFFFF" stroke="#E5E7EB" strokeWidth={1} />
                         {southSeaPath && <path d={southSeaPath} fill="#F3F4F6" stroke="#CBD5E1" strokeWidth={0.6} />}
-                        <text x={INSET_BOX.x + INSET_BOX.w / 2} y={INSET_BOX.y + INSET_BOX.h - 8} textAnchor="middle" fontSize={10} fill="#9CA3AF">南海诸岛</text>
+                        <text x={INSET_BOX.x + INSET_BOX.w / 2} y={INSET_BOX.y + INSET_BOX.h - 8} textAnchor="middle" fontSize={10} fill={tileStrokes ? 'rgba(255,255,255,0.85)' : '#9CA3AF'}>南海诸岛</text>
                     </g>
                 )}
 
@@ -434,25 +522,26 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                         const isActive = String(point.id) === String(activeId);
                         return (
                             <g key={point.id}>
-                                {isActive && <circle cx={x} cy={y} r={r + 7} fill="none" stroke={color} strokeWidth={1.5} opacity={0.7} />}
+                                {isActive && <circle cx={x} cy={y} r={(r + 7) * strokeScale} fill="none" stroke={color} strokeWidth={1.5 * strokeScale} opacity={0.7} />}
                                 <circle
                                     cx={x}
                                     cy={y}
-                                    r={r}
+                                    r={r * strokeScale}
                                     fill={color}
                                     fillOpacity={0.78}
                                     stroke="#FFFFFF"
-                                    strokeWidth={isActive ? 2 : 1.2}
+                                    strokeWidth={(isActive ? 2 : 1.2) * strokeScale}
                                     style={{ cursor: onSelect ? 'pointer' : 'default' }}
-                                    onMouseMove={(e) => showHover(point, e.clientX, e.clientY)}
+                                    onMouseMove={(e) => { if (!dragRef.current) showHover(point, e.clientX, e.clientY); }}
                                     onMouseLeave={() => setHover(null)}
-                                    onClick={() => onSelect?.(point)}
+                                    onClick={() => { if (!draggedRef.current) onSelect?.(point); }}
                                 >
                                     <title>{point.title}</title>
                                 </circle>
                             </g>
                         );
                     })}
+                </g>
                 </g>
             </svg>
 
@@ -474,29 +563,40 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                         ))}
                     </div>
                 )}
-                <div className="geo-map-layer-switch" data-layer={effectiveLayer} role="group" aria-label="地图图层">
+                <div className="geo-map-layer-switch" data-layer={layer} role="group" aria-label="地图图层">
                     <span className="geo-map-layer-caption">图层</span>
                     {LAYER_OPTIONS.map((option) => (
                         <button
                             key={option.value}
                             type="button"
-                            className={`geo-map-layer-btn${effectiveLayer === option.value ? ' is-active' : ''}`}
-                            aria-pressed={effectiveLayer === option.value}
-                            disabled={isGlobal}
-                            title={isGlobal ? '全球视图暂用轮廓底图' : undefined}
+                            className={`geo-map-layer-btn${layer === option.value ? ' is-active' : ''}`}
+                            aria-pressed={layer === option.value}
                             onClick={() => setLayer(option.value)}
                         >
                             {option.label}
                         </button>
                     ))}
                 </div>
-                {isGlobal ? (
-                    <div className="geo-map-layer-status">全球视图暂用轮廓底图</div>
-                ) : (tileLayer && failedTiles.size > 0 && (
+                {tileLayer && failedTiles.size > 0 && (
                     <div className="geo-map-layer-status">
                         {tileFallback ? '影像瓦片不可用 · 已回退行政轮廓' : '部分瓦片不可用 · 已保留行政轮廓'}
                     </div>
-                ))}
+                )}
+                {view.k > 1 && <div className="geo-map-layer-status">Ctrl/⌘ + 滚轮缩放 · 拖动平移</div>}
+            </div>
+
+            {/* 缩放控件：右侧居中，避开右上角图层控件与右下角南海缩略图 */}
+            <div className="geo-map-zoom-control" role="group" aria-label="地图缩放">
+                <button type="button" aria-label="放大" title="放大（也可 Ctrl/⌘ + 滚轮）"
+                    disabled={view.k >= MAX_ZOOM}
+                    onClick={() => zoomBy(1.4, WIDTH / 2, HEIGHT / 2)}>+</button>
+                <button type="button" aria-label="缩小" title="缩小（也可 Ctrl/⌘ + 滚轮）"
+                    disabled={view.k <= MIN_ZOOM}
+                    onClick={() => zoomBy(1 / 1.4, WIDTH / 2, HEIGHT / 2)}>−</button>
+                <button type="button" className="geo-map-zoom-reset" title="重置视图"
+                    disabled={view.k === 1}
+                    onClick={() => setView({ k: 1, tx: 0, ty: 0 })}>重置</button>
+                <div className="geo-map-zoom-level">{view.k.toFixed(1)}×</div>
             </div>
 
             {/* 悬浮信息卡 */}

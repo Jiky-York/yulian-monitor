@@ -1,4 +1,4 @@
-/* ── GeoMap 视图/图层切换控件、图层状态与图例 ─────────────────── */
+/* ── GeoMap 视图/图层/缩放控件、图层状态与图例 ───────────────── */
 .geo-map-layer-control {
   position: absolute;
   top: 12px;
@@ -69,10 +69,54 @@
   border-color: var(--gray-900);
 }
 
-/* 全球视图下瓦片底图不可用，图层按钮禁用但仍显示当前有效的轮廓底图 */
 .geo-map-layer-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+/* 缩放控件：右侧居中，按钮与倍率读数成组 */
+.geo-map-zoom-control {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 3px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid var(--gray-200);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+.geo-map-zoom-control button {
+  width: 26px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+  color: var(--gray-700);
+  background: transparent;
+  border: 0;
+  border-radius: 2px;
+  cursor: pointer;
+}
+.geo-map-zoom-control button:hover:not(:disabled) { color: var(--gray-900); background: var(--gray-100); }
+.geo-map-zoom-control button:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 1px; }
+.geo-map-zoom-control button:disabled { opacity: 0.4; cursor: not-allowed; }
+.geo-map-zoom-control .geo-map-zoom-reset { font-size: 10px; }
+.geo-map-zoom-level {
+  width: 26px;
+  padding: 3px 0 1px;
+  font-size: 10px;
+  text-align: center;
+  color: var(--gray-400);
+  border-top: 1px solid var(--gray-100);
 }
 
 .geo-map-scope-switch .geo-map-scope-btn.is-active {

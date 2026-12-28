@@ -244,7 +244,7 @@ export default function GeoMapPage() {
                                     </button>
                                 ))}
                             </div>
-                            <span className="map-layer-hint"><Layers size={13} strokeWidth={1.8} />图层切换：行政轮廓 / 卫星影像 / 地形晕渲（地图右上角控件）</span>
+                            <span className="map-layer-hint"><Layers size={13} strokeWidth={1.8} />图层切换：行政轮廓 / 卫星影像 / 地形晕渲；右侧按钮或 Ctrl/⌘ + 滚轮缩放 · 拖动平移</span>
                             <span className="panel-subtitle">
                                 {updatedAt ? `更新于 ${updatedAt} · ` : ''}每 {refreshMs / 1_000} 秒自动刷新 · {provinceText}
                             </span>
