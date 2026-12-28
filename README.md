@@ -96,7 +96,7 @@ Copy-Item .env.example .env
 | `AI_MODEL` | 主分析模型 |
 | `AI_BACKUP_MODELS` | 备用模型 JSON 数组 |
 | `LOG_LEVEL` | 后端日志级别 |
-| `CORS_ORIGINS` | 前端允许访问的地址，多个地址用英文逗号分隔 |
+| `CORS_ORIGINS` | 前端允许访问的地址，多个地址用英文逗号分隔；默认含 `localhost` 与 `127.0.0.1` 的 5173/5174 端口，用 IP 访问前端时无需另改配置 |
 | `ADMIN_USERNAME` | 初始管理员用户名 |
 | `ADMIN_EMAIL` | 初始管理员邮箱 |
 | `ADMIN_PASSWORD` | 初始管理员密码 |
@@ -178,7 +178,7 @@ pnpm dev
 | 认证 | `POST /api/auth/login`、`POST /api/auth/register`、`POST /api/auth/refresh` |
 | 管理 | `GET /api/admin/users`、`PATCH /api/admin/users/{id}`、`DELETE /api/admin/users/{id}`、`GET /api/admin/stats` |
 | 文章 | `GET /api/articles/`、`GET /api/articles/{id}` |
-| 分析 | `GET /api/analysis/sentiment`、`GET /api/analysis/trend`、`GET /api/analysis/hotspots`、`GET /api/analysis/platform-comparison`、`GET /api/analysis/geo`、`GET /api/analysis/timeline`、`GET /api/analysis/diffusion` |
+| 分析 | `GET /api/analysis/sentiment`、`GET /api/analysis/trend`、`GET /api/analysis/hotspots`、`GET /api/analysis/platform-comparison`、`GET /api/analysis/geo`（支持 `scope=global|china`、`limit`，默认 1000、上限 5000）、`GET /api/analysis/timeline`、`GET /api/analysis/diffusion` |
 | 爬虫 | `POST /api/crawler/trigger`、`POST /api/crawler/batch`、`POST /api/crawler/public-sync`、`GET /api/crawler/pool`、`GET /api/crawler/metrics`、`GET /api/crawler/status`、`GET /api/crawler/jobs`、`GET /api/crawler/jobs/statistics` |
 | 监控 | `GET /api/monitor/status`、`GET /api/monitor/topics`、`POST /api/monitor/check`、`POST /api/monitor/start`、`POST /api/monitor/stop`、`PATCH /api/monitor/config`、`GET /api/monitor/stream`（SSE）、`GET /api/monitor/stream-status` |
 | 事件 | `GET /api/events`、`GET /api/events/statistics`、`GET /api/events/{id}`、`GET /api/events/{id}/articles`、`GET /api/events/{id}/timeline`、`POST /api/events/recategorize` |
@@ -205,11 +205,11 @@ pnpm build
 
 ## 本轮新增功能
 
-- **全局态势地图页**：侧边栏「系统首页」之后的「全局态势」入口对应 `/map` 页面，用简化的中国行政区划边界数据在浏览器里直接绘制矢量地图，不依赖地图服务。页面同时给出地理标注事件数、覆盖省级区域数、高风险事件数三项指标和按热度排序的事件清单，点击地图圆点或清单条目可定位事件，再跳转到事件详情；数据来自 `GET /api/analysis/geo`，每 30 秒自动刷新，请求失败时降级为空态并给出提示，不会白屏。
+- **全局态势地图页**：侧边栏「系统首页」之后的「全局态势」入口对应 `/map` 页面，用简化的中国行政区划边界数据在浏览器里直接绘制矢量地图，不依赖地图服务。页面提供「中国 / 全球」单一视图口径切换（标题栏一组控件，地图内部不再重复），给出地理标注事件数、中国境内落点、境外落点、高风险事件数四项指标和按热度排序的事件清单（最多显示 60 条）；点击地图圆点或清单条目可定位事件，再跳转到事件详情。数据来自 `GET /api/analysis/geo?scope=global|china&limit=1000`，`limit` 上限 5000，扫描近 1000 个事件及其关联文章正文里的真实「经纬度 lon,lat」线索与中文地名，不合成坐标；页面明示「已扫描 / 全库」口径与境内、境外、未标注的区分，每 30 秒自动刷新，无落点时给出可操作空态，请求失败时降级为空态并给出提示，不会白屏。
 - **系统首页地图卡片**：首页新增「全局态势地图」卡片，与地图页复用同一套绘制逻辑和数据接口，点击圆点跳转事件详情，点击「查看大图 →」进入 `/map`。
 - **系统首页热点监控卡片**：新增「热点监控」状态卡片，读取 `GET /api/monitor/status` 展示启用状态、巡检间隔、触发阈值、最近巡检时间以及命中与触发次数。接口不可用时只显示「监控状态暂不可用」，不影响首页其他内容。
 
-地图绘制方式：内置的 `frontend/src/assets/china.geo.json` 保存了坐标精度精简到四位小数的省级边界，组件把经纬度用简易墨卡托投影换算为 SVG 坐标后绘制省份轮廓；事件散点按风险等级着色、按热度调整半径，并配有省份命中高亮、经纬网、南海诸岛缩略图和图例。
+地图绘制方式：内置的 `frontend/src/assets/china.geo.json` 保存了坐标精度精简到四位小数的省级边界，组件把经纬度用简易墨卡托投影换算为 SVG 坐标后绘制省份轮廓；事件散点按风险等级着色、按热度调整半径，并配有省份命中高亮、经纬网、南海诸岛缩略图和图例。中国视图与全球视图各有一套投影边界：全球视图覆盖经度 −180°~180°、纬度 −60°~80°，画 30° 间隔的淡经纬网与刻度，省界按同一投影缩小；越界或缺失坐标的落点直接跳过，不猜测位置。Esri 卫星/地形瓦片只在中国视图启用，全球视图强制轮廓底图并禁用图层按钮；图例固定在左下角，与右上角控件分开，避免遮挡。
 
 ## 采集量级与吞吐优化
 
@@ -237,13 +237,13 @@ pnpm build
 
 **事件范围与数据真实性**：事件不再局限于灾害类，也覆盖舆情类事件（HN 讨论、GDELT 新闻、新浪要闻等真实公开内容），用本地相关性规则标注后入库并参与事件归并，从而把文章数与事件数提升到千级量级。全部条数都来自真实公开接口的真实响应，系统不注入任何演示/合成数据充量级；接口限流、空响应或解析失败都如实记入 `errors`，可在 `GET /api/crawler/metrics` 中查看真实产出与瓶颈。
 
-**规则概括、重分类与配图**：多语言长标题由 `services/event_summary_service.py` 的确定性规则概括成 ≤24 字中文短标题、≤60 字中文摘要，并重分类到「地震灾害 / 气象灾害 / 山火 / 火山 / 地质灾害 / 舆情热点 / 其他」7 类；事件带 `image_url`，映射到 Wikimedia Commons 上实测可访问的真实类别示意图（地震、山火、火山、洪水、报刊），便于快速判断事件类型，示意图不等于现场照片。新建事件在生成时即套用该规则，存量事件可用 `POST /api/events/recategorize` 幂等重跑。
+**规则概括、重分类与配图**：多语言长标题由 `services/event_summary_service.py` 的确定性规则概括成 ≤30 字中文短标题、≤60 字中文摘要；标题不用省略号截断，同类同名的事件补真实时间后缀（`MM-DD HH时`）区分，避免清单里出现大量不可辨识的重复项；并重分类到「地震灾害 / 气象灾害 / 山火 / 火山 / 地质灾害 / 舆情热点 / 其他」7 类；事件带 `image_url`，映射到 Wikimedia Commons 上实测可访问的真实类别示意图（地震、山火、火山、洪水、报刊），便于快速判断事件类型，示意图不等于现场照片。新建事件在生成时即套用该规则，存量事件可用 `POST /api/events/recategorize` 幂等重跑。
 
 **自适应数据流监控**：`GET /api/monitor/stream` 为 SSE 实时通道（需 Bearer 鉴权），默认每 30 秒推送一次真实快照（文章/事件总数、新增量、类别分布、高热事件、真实采集指标）；当最近 15 分钟内出现热度 ≥ `STREAM_HOT_THRESHOLD` 的事件时，推送间隔自动切到 3 秒的实时模式，活跃窗口过后回到定时更新；前端流式不可用时降级到 `GET /api/monitor/stream-status` 轮询，并在实时模式下同步提高页面刷新频率。
 
 ## 界面布局
 
-采用「左侧主导航 + 精简顶部栏」的全局框架：顶部只放品牌、运行状态与用户信息，全部 12 个页面入口集中在左侧栏——上方 5 个一级入口（首页/态势/事件/报告/分析），下方按「研判工具 / 数据与处置 / 系统管理」三组折叠合并，默认只展开当前页面所属分组，避免平铺十几个链接；侧栏可一键收起为 64px 图标轨，窄屏强制图标轨、点击展开为覆盖式侧栏，保证任何宽度下都能到达所有页面。迭代后的排版：首页为「KPI 条 → 数据流实时监控条 → 主驾驶舱（左侧大幅态势地图 / 右侧带真实类别示意图的实时事件流与监控状态）→ 概览与 2×2 图表栅格 → 底部真实采集指标表」；态势页为「KPI 条 → 数据流实时监控条 → 地图 + 事件清单栅格 → 态势动态推演」。数据流条用 SSE 展示定时/实时模式、推送间隔、阈值、新增文章/事件、可点击的高热事件与类别分布，流式不可用自动降级轮询；实时模式下页面刷新间隔同步提速。地图内置「行政轮廓 / 卫星影像 / 地形晕渲」切换（Esri 公开瓦片，按现有墨卡托投影对齐，瓦片失败自动回退轮廓）。事件标题经规则概括成 ≤24 字中文并归入 7 类，配 Wikimedia Commons 的真实类别示意图。「态势动态推演」推演的是**某个事件的扩散过程**，而非降雨：用 `GET /api/analysis/diffusion` 取该事件同类真实信号的时间切片、真实经纬度落点与球面距离，从起点逐步向外画出扩散轨迹与扩散环，支持事件选择、播放/暂停、时间轴与倍速；只绘制接口返回的真实坐标，无落点时显示「暂无扩散数据」空态。全部使用 CSS Grid/Flex 与现有黑白灰加蓝色强调的视觉体系，在 1200/900/640px 断点下自适应，不新增页面与依赖。
+采用「左侧主导航 + 精简顶部栏」的全局框架：顶部只放品牌、运行状态与用户信息，全部 12 个页面入口集中在左侧栏——上方 5 个一级入口（首页/态势/事件/报告/分析），下方按「研判工具 / 数据与处置 / 系统管理」三组折叠合并，默认只展开当前页面所属分组，避免平铺十几个链接；侧栏可一键收起为 64px 图标轨，窄屏强制图标轨、点击展开为覆盖式侧栏，保证任何宽度下都能到达所有页面。迭代后的排版：首页为「KPI 条 → 数据流实时监控条 → 主驾驶舱（左侧大幅态势地图 / 右侧带真实类别示意图的实时事件流与监控状态）→ 概览与 2×2 图表栅格 → 底部真实采集指标表」；态势页为「KPI 条 → 数据流实时监控条 → 地图 + 事件清单栅格 → 态势动态推演」。数据流条用 SSE 展示定时/实时模式、推送间隔、阈值、新增文章/事件、可点击的高热事件与类别分布，流式不可用自动降级轮询；实时模式下页面刷新间隔同步提速。地图内置「行政轮廓 / 卫星影像 / 地形晕渲」切换（Esri 公开瓦片，按现有墨卡托投影对齐，瓦片失败自动回退轮廓）。事件标题经规则概括成 ≤30 字中文（不使用省略号，重名时补真实时间后缀）并归入 7 类，配 Wikimedia Commons 的真实类别示意图。「态势动态推演」推演的是**某个事件的扩散过程**，而非降雨：用 `GET /api/analysis/diffusion` 取该事件同类真实信号的时间切片、真实经纬度落点与球面距离，从起点逐步向外画出扩散轨迹与扩散环，支持事件选择、播放/暂停、时间轴与倍速；只绘制接口返回的真实坐标，无落点时显示「暂无扩散数据」空态。全部使用 CSS Grid/Flex 与现有黑白灰加蓝色强调的视觉体系，在 1200/900/640px 断点下自适应，不新增页面与依赖。
 
 ## 术语小词典
 

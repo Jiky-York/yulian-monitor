@@ -1,4 +1,4 @@
-/* ── GeoMap 图层切换控件与图层状态 ─────────────────────────────── */
+/* ── GeoMap 视图/图层切换控件、图层状态与图例 ─────────────────── */
 .geo-map-layer-control {
   position: absolute;
   top: 12px;
@@ -11,7 +11,8 @@
   max-width: calc(100% - 24px);
 }
 
-.geo-map-layer-switch {
+.geo-map-layer-switch,
+.geo-map-scope-switch {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -34,7 +35,8 @@
   white-space: nowrap;
 }
 
-.geo-map-layer-btn {
+.geo-map-layer-btn,
+.geo-map-scope-btn {
   padding: 5px 8px;
   font-size: 11px;
   line-height: 1.2;
@@ -47,21 +49,35 @@
   transition: color var(--transition), background var(--transition), border-color var(--transition);
 }
 
-.geo-map-layer-btn:hover {
+.geo-map-layer-btn:hover:not(:disabled),
+.geo-map-scope-btn:hover {
   color: var(--gray-900);
   background: var(--gray-100);
 }
 
-.geo-map-layer-btn:focus-visible {
+.geo-map-layer-btn:focus-visible,
+.geo-map-scope-btn:focus-visible {
   outline: 2px solid var(--accent-blue);
   outline-offset: 1px;
 }
 
-.geo-map-layer-btn.is-active {
+.geo-map-layer-btn.is-active,
+.geo-map-scope-btn.is-active {
   color: #FFFFFF;
   font-weight: 600;
   background: var(--gray-900);
   border-color: var(--gray-900);
+}
+
+/* 全球视图下瓦片底图不可用，图层按钮禁用但仍显示当前有效的轮廓底图 */
+.geo-map-layer-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.geo-map-scope-switch .geo-map-scope-btn.is-active {
+  background: var(--accent-blue);
+  border-color: var(--accent-blue);
 }
 
 /* 真实影像/晕渲图层启用时，用主题蓝标记当前底图状态 */
@@ -85,15 +101,28 @@
   white-space: nowrap;
 }
 
+/* 经纬网不参与鼠标命中，避免遮挡圆点的悬浮/点击事件 */
+.geo-map-graticule { pointer-events: none; }
+
+/* 图例固定在左下角，与右上角控件保持明确间距，窄屏下也不溢出 */
+.geo-map-legend {
+  box-sizing: border-box;
+  max-width: calc(100% - 24px);
+  z-index: 1;
+}
+
 @media (max-width: 900px) {
   .geo-map-layer-control {
     top: 8px;
     right: 8px;
     max-width: calc(100% - 16px);
   }
-  .geo-map-layer-switch { padding: 2px; gap: 1px; }
+  .geo-map-layer-switch,
+  .geo-map-scope-switch { padding: 2px; gap: 1px; }
   .geo-map-layer-caption { display: none; }
-  .geo-map-layer-btn { padding: 4px 6px; font-size: 10px; }
+  .geo-map-layer-btn,
+  .geo-map-scope-btn { padding: 4px 6px; font-size: 10px; }
+  .geo-map-legend { max-width: calc(100% - 16px); font-size: 10px; }
 }
 
 @media (max-width: 640px) {
@@ -103,6 +132,8 @@
     gap: 4px;
     max-width: calc(100% - 12px);
   }
-  .geo-map-layer-btn { padding: 3px 5px; }
+  .geo-map-layer-btn,
+  .geo-map-scope-btn { padding: 3px 5px; }
   .geo-map-layer-status { font-size: 9px; white-space: normal; }
+  .geo-map-legend { max-width: calc(100% - 12px); }
 }

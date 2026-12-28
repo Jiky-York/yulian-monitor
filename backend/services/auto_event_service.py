@@ -283,7 +283,9 @@ class AutoEventService:
 
         # 规则层面的概括与重分类：短中文标题 / 摘要 / 固定 7 类 / 类别示意图
         # （Wikimedia Commons 公开类别示意图，非事件现场照片）
-        brief = summarize(title=event_title, summary=summary, category=category)
+        seen_time = min(article_times) if article_times else fallback_time
+        brief = summarize(title=event_title, summary=summary, category=category,
+                          time_hint=seen_time.isoformat() if seen_time else "")
 
         event = Event(
             title=brief["title"],

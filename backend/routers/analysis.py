@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_, Integer, desc
 from datetime import timedelta
@@ -183,29 +183,34 @@ async def get_platform_comparison(
 
 @router.get("/geo")
 async def get_geo_distribution(
-    limit: int = Query(200, ge=1, le=500),
+    scope: str = Query("global"),
+    limit: int = Query(1000, ge=1, le=5000),
     db: AsyncSession = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
-    """全局态势地图数据：把事件标题/摘要里的地名映射到经纬度。
+    """全局态势地图数据：按真实坐标线索给事件落点，并区分境内/境外。
 
-    不依赖外部地图服务，坐标来自 utils/geo_utils.py 内置的省市字典；
-    没有地理线索的事件不会凭空造点，避免出现假位置。
+    坐标只来自两处：GeoUtils 省市字典命中的中文地名，或官方源文章正文里的
+    「经纬度 lon,lat」字段。没有坐标的事件只计入数量，绝不凭空造点。
+    scope=china 只返回境内落点，scope=global 返回全部；落点按热度降序最多 800 个。
     """
-    from models.event import Event
+    import re
+    from models.event import Event, EventArticle
     from utils.geo_utils import GeoUtils
 
+    if scope not in ("china", "global"):
+        raise HTTPException(status_code=400, detail="scope 只支持 china / global")
+
+    provinces = getattr(GeoUtils, "PROVINCE_COORDINATES", {}) or {}
     locations = getattr(GeoUtils, "IP_LOCATION_MAP", {}) or {}
-    extract = getattr(GeoUtils, "extract_location_from_text", None)
+    extract = getattr(GeoUtils, "extract_locations_from_text", None)
 
     def locate(text: str):
         if callable(extract):
             try:
-                found = extract(text)
-                if isinstance(found, str) and found in locations:
-                    return found, locations[found]
-                if isinstance(found, (tuple, list)) and len(found) == 2:
-                    return str(found[0]), found[1]
+                found = extract(text, 1)
+                if found and found[0] in locations:
+                    return found[0], locations[found[0]]
             except Exception:
                 pass
         for name, coord in locations.items():
@@ -213,41 +218,96 @@ async def get_geo_distribution(
                 return name, coord
         return None
 
+    def nearest_province(lng, lat):
+        best, distance = "", 10 ** 9
+        for name, coord in provinces.items():
+            try:
+                d = (float(coord[0]) - lng) ** 2 + (float(coord[1]) - lat) ** 2
+            except (TypeError, ValueError, IndexError):
+                continue
+            if d < distance:
+                best, distance = name, d
+        return best if distance <= 36 else "中国境内"
+
+    # 官方结构化源（USGS/EONET）文章正文里带真实经纬度，一次 join 取出
+    coord_map: Dict[int, tuple] = {}
+    coord_re = re.compile(r"经纬度\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)")
+    try:
+        rows = await db.execute(
+            select(EventArticle.event_id, Article.content)
+            .join(Article, Article.id == EventArticle.article_id).limit(20000)
+        )
+        for event_id, content in rows.all():
+            if event_id in coord_map or not content:
+                continue
+            found = coord_re.search(str(content))
+            if found:
+                try:
+                    coord_map[int(event_id)] = (float(found.group(1)), float(found.group(2)))
+                except (TypeError, ValueError):
+                    continue
+    except Exception:
+        pass
+
     result = await db.execute(select(Event).order_by(desc(Event.id)).limit(limit))
     events = result.scalars().all()
+    events_total = (await db.execute(select(func.count(Event.id)))).scalar() or 0
+
     points = []
     for event in events:
-        text = f"{event.title or ''} {event.summary or ''} {event.category or ''}"
-        found = locate(text)
-        if not found:
+        position = coord_map.get(event.id)
+        if position is None:
+            found = locate(f"{event.title or ''} {event.summary or ''} {event.category or ''}")
+            if found:
+                position = found[1]
+        if position is None:
             continue
-        name, coord = found
         try:
-            lng, lat = float(coord[0]), float(coord[1])
+            lng, lat = float(position[0]), float(position[1])
         except (TypeError, ValueError, IndexError):
             continue
+        if not (-180 <= lng <= 180 and -90 <= lat <= 90):
+            continue
+        kind = "domestic" if 73 <= lng <= 136 and 16 <= lat <= 55 else "overseas"
+        if scope == "china" and kind != "domestic":
+            continue
+        location = nearest_province(lng, lat) if kind == "domestic" else "境外落点"
         risk = getattr(event.risk_level, "value", event.risk_level)
         points.append({
             "id": event.id,
             "title": event.title,
             "lat": lat,
             "lng": lng,
-            "location": name,
+            "location": location,
+            "scope": kind,
+            "image_url": getattr(event, "image_url", None),
+            "category": event.category,
+            "time": event.first_seen_at.isoformat() if event.first_seen_at else "",
             "risk_level": risk or "low",
             "heat_score": float(event.heat_score or 0),
             "article_count": int(event.article_count or 0),
             "credibility_score": int(event.credibility_score or 0),
             "status": getattr(event.status, "value", event.status),
         })
+
+    risk_rank = {"critical": 3, "high": 2, "medium": 1, "low": 0}
+    points.sort(key=lambda p: (p["heat_score"], risk_rank.get(p["risk_level"], 0), p["id"]),
+                reverse=True)
+    points = points[:800]
+
     return {
         "success": True,
         "data": {
             "points": points,
             "summary": {
                 "total": len(points),
-                "provinces": len({p["location"] for p in points}),
+                "domestic": sum(1 for p in points if p["scope"] == "domestic"),
+                "overseas": sum(1 for p in points if p["scope"] == "overseas"),
+                "provinces": len({p["location"] for p in points
+                                  if p["scope"] == "domestic" and p["location"] != "中国境内"}),
                 "high_risk": sum(1 for p in points if p["risk_level"] in ("high", "critical")),
                 "events_scanned": len(events),
+                "events_total": int(events_total),
             },
         },
     }

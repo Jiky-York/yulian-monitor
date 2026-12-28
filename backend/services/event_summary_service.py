@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.event import Event
 
-MAX_TITLE = 24
+MAX_TITLE = 30
 MAX_SUMMARY = 60
 
 # Wikimedia Commons 按类别选取的公开类别示意图（HTTP 200 image/jpeg，可直接用于 <img>）
@@ -79,6 +79,15 @@ _OPINION_TOPIC_RE = re.compile(r"舆情热点[：:]\s*(.+?)(?=[（(]|$)")
 _EONET_TOPIC_RE = re.compile(r"官方灾情通报[：:]\s*(.+?)(?=[（(]|$)")
 _ISO_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})")
 _ZH_PLACE_RE = re.compile(r"[\u4e00-\u9fff]{2,6}(?:省|市|县|区|镇|州|村)")
+# 原文中出现的真实事件时刻：ISO（含秒/毫秒/时区）、「发震(时刻) YYYY-MM-DD ...」、
+# 「YYYY-MM-DD HH:MM:SS」以及概括摘要里的「发震 YYYY-MM-DD HH:MM UTC」
+_EVENT_TIME_RE = re.compile(
+    r"(?:(?:发震时刻|发震|发生时刻|发生)\s*[:：]?\s*)?"
+    r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})"
+    r"(?::\d{2})?(?:\.\d+)?(?:Z|UTC|[+-]\d{2}:?\d{2})?"
+)
+# 已带时间消歧后缀的标题：重跑时不再追加
+_TIME_SUFFIX_RE = re.compile(r"·\s*\d{2}-\d{2}\s+\d{2}时\s*$")
 
 # 英文地名后缀 -> 中文地名（CA 按需求映射为「美国加州」）
 _REGION_ZH = {
@@ -101,6 +110,19 @@ def _clip(text: str, limit: int) -> str:
     return value[:max(1, limit - 1)].rstrip() + "…"
 
 
+def _clip_clean(text: str, limit: int) -> str:
+    """标题专用截断：不加省略号，尽量停在词边界，避免在短标题里留下英文残词。"""
+    value = _clean(text)
+    if len(value) <= limit:
+        return value.strip(" ，,、；;:：-")
+    head = value[:limit].rstrip()
+    if re.search(r"[A-Za-z]", head):
+        cut = head.rfind(" ")
+        if cut >= max(6, limit // 2):
+            head = head[:cut]
+    return head.strip(" ，,、；;:：-")
+
+
 def _clip_clause(text: str, limit: int) -> str:
     """中文正文按分句截断，避免标题停在半个词上"""
     value = _clean(text)
@@ -108,7 +130,7 @@ def _clip_clause(text: str, limit: int) -> str:
         return value
     head = value[:limit]
     cut = max(head.rfind(p) for p in ("，", "；", "。", "、", ","))
-    return head[:cut].rstrip("，；。、,") if cut >= max(8, limit // 2) else _clip(value, limit)
+    return head[:cut].rstrip("，；。、,") if cut >= max(8, limit // 2) else _clip_clean(value, limit)
 
 
 def _first_group(patterns: Iterable[re.Pattern], *texts: str) -> str:
@@ -130,6 +152,29 @@ def _first_match(pattern: re.Pattern, *texts: str) -> str:
 
 def _has_cjk(text: str) -> bool:
     return bool(_CJK_RE.search(text))
+
+
+def _time_suffix(*texts: str) -> str:
+    """从原文里识别真实事件时刻，返回 ' · MM-DD HH时'；无时刻返回空串。
+
+    只匹配原文自带的日期时间字符串，绝不使用当前时间冒充事件时间。
+    """
+    for text in texts:
+        match = _EVENT_TIME_RE.search(text or "")
+        if match:
+            return " · %s-%s %s时" % (match.group(2), match.group(3), match.group(4))
+    return ""
+
+
+def _disambiguate(title: str, *texts: str) -> str:
+    """给重复短标题追加真实时刻后缀；已有后缀则原样返回，保证重跑幂等。"""
+    value = _clean(title)
+    if not value or _TIME_SUFFIX_RE.search(value):
+        return value
+    suffix = _time_suffix(*texts)
+    if not suffix:
+        return value
+    return _clip_clean(value, MAX_TITLE - len(suffix)) + suffix
 
 
 def _strip_meta(text: str) -> str:
@@ -157,15 +202,15 @@ def _normalize_place(place: str) -> str:
     if not value:
         return "未知地区"
     if _has_cjk(value) and not re.search(r"[A-Za-z]{3,}", value):
-        return _clip(value, 10)
+        return _clip_clean(value, 10)
     if value in _REGION_ZH:
         return _REGION_ZH[value]
     parts = [_clean(part) for part in value.split(",") if _clean(part)]
     last = parts[-1] if parts else value
     if last in _REGION_ZH:
         return _REGION_ZH[last]
-    short = last if re.search(r"[A-Za-z]", last) else value
-    return "境外" + _clip(short, 10)
+    # 未知英文地名不再拼进标题：用统一的中文「境外」标签，避免 "境外Northern…" 这类残词
+    return "境外"
 
 
 def _zh_terms(text: str) -> Tuple[str, str]:
@@ -207,6 +252,9 @@ def _already_summarized(title: str, summary: str, category: str) -> bool:
     if not (category in CATEGORIES and 0 < len(title) <= MAX_TITLE
             and _has_cjk(title) and not any(p in title for p in _TOPIC_PREFIXES)):
         return False
+    # 旧规则留下的省略号 / 纯量级标签标题允许重跑修正，修好后仍是幂等
+    if "…" in title or re.search(r"关注\d+$", title):
+        return False
     # 舆情话题的英文词（如 Storms / flood / volcano）曾被误判成灾害时，允许重跑修正
     if title.startswith("舆情热议 · "):
         return category == "舆情热点"
@@ -224,7 +272,8 @@ def _usgs_result(title: str, summary: str, keyword: str) -> Tuple[str, str]:
         mag_title = "%.1f" % float(mag_raw)
     except (TypeError, ValueError):
         mag_title = ""
-    short_title = ("%s M%s 地震速报" % (place, mag_title)) if mag_title else "%s 地震速报" % place
+    short_title = ("%s M%s 地震速报" % (_clip_clean(place, 10), mag_title)) if mag_title \
+        else "%s 地震速报" % _clip_clean(place, 12)
 
     parts = ["官方速报：%s发生M%s级地震" % (_clip(place, 12), mag_raw or "未知")]
     depth = _first_match(_DEPTH_RE, summary, title)
@@ -269,7 +318,7 @@ def _eonet_result(title: str, summary: str, keyword: str) -> Tuple[str, str]:
     coords = _first_match(_COORD_RE, summary, title)
     if coords:
         parts.append("经纬度%s" % _clip(coords, 20))
-    return prefix + _clip(topic, MAX_TITLE - len(prefix)), _clip("；".join(parts), MAX_SUMMARY)
+    return prefix + _clip_clean(topic, MAX_TITLE - len(prefix)), _clip("；".join(parts), MAX_SUMMARY)
 
 
 def _opinion_result(title: str, summary: str, keyword: str) -> Tuple[str, str]:
@@ -290,7 +339,8 @@ def _opinion_result(title: str, summary: str, keyword: str) -> Tuple[str, str]:
     discussion = _first_match(_DISCUSSION_RE, summary, title)
     if discussion:
         parts.append("讨论%s条" % discussion)
-    return prefix + _clip(topic, MAX_TITLE - len(prefix)), _clip("；".join(parts), MAX_SUMMARY)
+    # 英文话题按词边界截断、不加省略号；区分度由真实事件时刻后缀提供
+    return prefix + _clip_clean(topic, MAX_TITLE - len(prefix)), _clip("；".join(parts), MAX_SUMMARY)
 
 
 def _generic_result(title: str, summary: str, keyword: str) -> str:
@@ -304,7 +354,7 @@ def _generic_result(title: str, summary: str, keyword: str) -> str:
     if not cleaned:
         cleaned = _strip_meta(keyword) or "未命名事件"
     if not _has_cjk(cleaned):
-        cleaned = "事件速览 · " + _clip(_strip_meta(cleaned), MAX_TITLE - len("事件速览 · "))
+        cleaned = "事件速览 · " + _clip_clean(_strip_meta(cleaned), MAX_TITLE - len("事件速览 · "))
     else:
         cleaned = _clip_clause(cleaned, MAX_TITLE)
     if not cleaned_body:
@@ -313,14 +363,14 @@ def _generic_result(title: str, summary: str, keyword: str) -> str:
 
 
 def summarize(title: str = "", summary: str = "", category: str = "",
-              keyword: str = "") -> Dict[str, str]:
+              keyword: str = "", time_hint: str = "") -> Dict[str, str]:
     """纯规则概括：返回 {"title", "summary", "category", "image_url"}"""
     title, summary, category, keyword = (_clean(title), _clean(summary),
                                          _clean(category), _clean(keyword))
-    # 已是本服务产出的短中文标题：保持标题/摘要/分类不变，只补齐类别示意图
+    # 已是本服务产出的短中文标题：摘要/分类不变，仅按原文真实时刻补一次消歧后缀
     if _already_summarized(title, summary, category):
         return {
-            "title": title,
+            "title": _disambiguate(title, summary, title),
             "summary": _clip(summary, MAX_SUMMARY),
             "category": category,
             "image_url": CATEGORY_IMAGES[category],
@@ -345,14 +395,15 @@ def summarize(title: str = "", summary: str = "", category: str = "",
                               MAX_SUMMARY)
 
     return {
-        "title": _clip(short_title, MAX_TITLE) or "未命名事件",
+        "title": _disambiguate(_clip_clean(short_title, MAX_TITLE) or "未命名事件",
+                              summary, title, keyword, time_hint),
         "summary": _clip(short_summary, MAX_SUMMARY),
         "category": category_out,
         "image_url": CATEGORY_IMAGES[category_out],
     }
 
 
-async def recategorize_events(db: AsyncSession, limit: int = 5000) -> dict:
+async def recategorize_events(db: AsyncSession, limit: int = 20000) -> dict:
     """批量概括/重分类历史事件（按 id 倒序），一次 commit；重复执行结果稳定"""
     rows = await db.execute(select(Event).order_by(Event.id.desc()).limit(max(0, int(limit))))
     events = list(rows.scalars().all())
@@ -362,6 +413,7 @@ async def recategorize_events(db: AsyncSession, limit: int = 5000) -> dict:
             title=event.title or "",
             summary=event.summary or "",
             category=event.category or "",
+            time_hint=event.first_seen_at.isoformat() if event.first_seen_at else "",
         )
         event.title = result["title"]
         event.summary = result["summary"]

@@ -14,10 +14,15 @@ export interface GeoPoint {
     heat_score: number;
     article_count: number;
     credibility_score: number;
+    scope?: 'domestic' | 'overseas';
+    image_url?: string;
+    category?: string;
+    time?: string;
 }
 
-// ── 可切换的底图图层 ─────────────────────────────────────────────
+// ── 可切换的底图图层与投影视图 ────────────────────────────────────
 export type MapLayer = 'outline' | 'satellite' | 'terrain';
+export type MapScope = 'china' | 'global';
 
 interface GeoMapProps {
     points: GeoPoint[];
@@ -26,12 +31,19 @@ interface GeoMapProps {
     showLegend?: boolean;
     activeId?: number | string | null;
     layer?: MapLayer;
+    scope?: MapScope;
+    // 页面已提供统一口径切换时可关闭内置控件，避免同屏出现两组「中国 / 全球」按钮
+    showScopeSwitch?: boolean;
 }
 
 const LAYER_OPTIONS: { value: MapLayer; label: string }[] = [
     { value: 'outline', label: '行政轮廓' },
     { value: 'satellite', label: '卫星影像' },
     { value: 'terrain', label: '地形晕渲' },
+];
+const SCOPE_OPTIONS: { value: MapScope; label: string }[] = [
+    { value: 'china', label: '中国' },
+    { value: 'global', label: '全球' },
 ];
 
 interface GeoFeature {
@@ -58,6 +70,7 @@ const WIDTH = 1000;
 const HEIGHT = 720;
 const RAD = Math.PI / 180;
 const MAIN_BOUNDS = { minLng: 73, maxLng: 136, minLat: 16, maxLat: 55 };
+const GLOBAL_BOUNDS = { minLng: -180, maxLng: 180, minLat: -60, maxLat: 80 };
 const INSET_BOUNDS = { minLng: 106, maxLng: 124, minLat: 3, maxLat: 25 };
 const INSET_BOX = { x: 858, y: 508, w: 126, h: 192 };
 
@@ -112,7 +125,18 @@ function buildPath(rings: number[][][], project: Projector): string {
 // 轮廓数据只在模块加载时计算一次，避免每次渲染重复遍历两万多个坐标点
 const geo = JSON.parse(chinaGeoText) as GeoCollection;
 const projectMain = createProjector(MAIN_BOUNDS, { x: 0, y: 0, w: WIDTH, h: HEIGHT });
+const projectGlobal = createProjector(GLOBAL_BOUNDS, { x: 0, y: 0, w: WIDTH, h: HEIGHT });
 const projectInset = createProjector(INSET_BOUNDS, INSET_BOX);
+
+// 全球视图淡经纬网：每 30° 一条经线 / 纬线，端点不重复标注
+const GRATICULE_LNGS = [-180, -150, -120, -90, -60, -30, 0, 30, 60, 90, 120, 150, 180];
+const GRATICULE_LATS = [-60, -30, 0, 30, 60];
+
+function degreeLabel(value: number, axis: 'lng' | 'lat') {
+    if (value === 0) return '0°';
+    const suffix = axis === 'lng' ? (value > 0 ? 'E' : 'W') : (value > 0 ? 'N' : 'S');
+    return `${Math.abs(value)}°${suffix}`;
+}
 
 // ── 真实瓦片底图：Web Mercator 世界像素与 projectMain 精确对齐 ──────
 // ArcGIS 公开服务无需 API key，z=4 即可覆盖 MAIN_BOUNDS 且瓦片数量最少
@@ -154,9 +178,12 @@ const TILES: Record<TileLayer, MapTile[]> = {
     satellite: buildTiles(TILE_SERVICES.satellite),
     terrain: buildTiles(TILE_SERVICES.terrain),
 };
-const provincePaths = geo.features
+const provincePathSet = (project: Projector) => geo.features
     .filter((feature) => !!feature.properties.name)
-    .map((feature) => ({ name: feature.properties.name, d: buildPath(ringsOf(feature), projectMain) }));
+    .map((feature) => ({ name: feature.properties.name, d: buildPath(ringsOf(feature), project) }));
+// 两套视图的省界同样只在模块加载时投影一次；全球视图下中国轮廓自然缩小
+const provincePaths = provincePathSet(projectMain);
+const provincePathsGlobal = provincePathSet(projectGlobal);
 // 缩略图同时放入南海断续线与海南省的南海诸岛，避免主图把南部岛礁裁掉
 const southSeaPath = geo.features
     .filter((feature) => !feature.properties.name || feature.properties.name === '海南省')
@@ -183,18 +210,27 @@ interface DrawnPoint {
 
 interface HoverState { point: GeoPoint; x: number; y: number }
 
-export function GeoMap({ points, height = 420, onSelect, showLegend = true, activeId = null, layer: layerProp = 'outline' }: GeoMapProps) {
+export function GeoMap({ points, height = 420, onSelect, showLegend = true, activeId = null, layer: layerProp = 'outline', scope: scopeProp = 'china', showScopeSwitch = true }: GeoMapProps) {
     const wrapRef = useRef<HTMLDivElement>(null);
     const [hover, setHover] = useState<HoverState | null>(null);
     const [wrapWidth, setWrapWidth] = useState(WIDTH);
     const [layer, setLayer] = useState<MapLayer>(layerProp);
+    const [viewScope, setViewScope] = useState<MapScope>(scopeProp);
     const [failedTiles, setFailedTiles] = useState<Set<string>>(() => new Set());
     const clipId = `geo-main-clip-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
+    const isGlobal = viewScope === 'global';
+    // 当前视图的投影范围与投影器：圆点与省界统一按它换算
+    const bounds = isGlobal ? GLOBAL_BOUNDS : MAIN_BOUNDS;
+    const project = isGlobal ? projectGlobal : projectMain;
+    const currentProvincePaths = isGlobal ? provincePathsGlobal : provincePaths;
+    // 全球视图只用行政轮廓底图，但保留 layer 状态，切回中国视图即恢复原图层
+    const effectiveLayer: MapLayer = isGlobal ? 'outline' : layer;
 
     // 外部 prop 作为初始/同步值，控件本身始终可独立切换
     useEffect(() => setLayer(layerProp), [layerProp]);
-    // 切换图层时清空失败记录，让新图层的瓦片重新尝试一次（不循环重试）
-    useEffect(() => setFailedTiles(new Set()), [layer]);
+    useEffect(() => setViewScope(scopeProp), [scopeProp]);
+    // 切换图层或视图时清空失败记录，让瓦片重新尝试一次（不循环重试）
+    useEffect(() => setFailedTiles(new Set()), [layer, viewScope]);
 
     // 跟随容器宽度变化，保证悬浮卡与图例始终贴合等比缩放后的地图
     useEffect(() => {
@@ -219,11 +255,13 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
     }, [points]);
 
     const drawn = useMemo<DrawnPoint[]>(() => points
+        // 超出当前视图投影范围的点直接跳过，不做坐标兜底或伪造
         .filter((point) => Number.isFinite(point.lat) && Number.isFinite(point.lng)
-            && point.lng >= 70 && point.lng <= 140 && point.lat >= 3 && point.lat <= 56)
+            && point.lng >= bounds.minLng && point.lng <= bounds.maxLng
+            && point.lat >= bounds.minLat && point.lat <= bounds.maxLat)
         .map((point, index) => {
             // 同一地点多个事件做极小偏移，避免圆点完全重叠
-            const [px, py] = projectMain(point.lng, point.lat);
+            const [px, py] = project(point.lng, point.lat);
             const heat = Math.max(0, Number(point.heat_score) || 0);
             return {
                 point,
@@ -232,7 +270,10 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                 r: 3.6 + Math.min(Math.sqrt(heat), 10) * 1.05,
                 color: RISK_COLORS[point.risk_level] ?? '#6B7280',
             };
-        }), [points]);
+        })
+        // 投影结果再按画布范围裁剪一次，确保不会画到画布外
+        .filter(({ x, y, r }) => x + r >= 0 && x - r <= WIDTH && y + r >= 0 && y - r <= HEIGHT),
+    [points, isGlobal]);
 
     const showHover = (point: GeoPoint, clientX: number, clientY: number) => {
         const rect = wrapRef.current?.getBoundingClientRect();
@@ -245,7 +286,8 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
     const mapLeft = (wrapWidth - WIDTH * drawingScale) / 2;
     const tooltipLeft = hover ? Math.min(Math.max(hover.x + 14, 8), Math.max(8, wrapWidth - 236)) : 0;
 
-    const tileLayer: TileLayer | null = layer === 'outline' ? null : layer;
+    // 全球投影与 z=4 的 Esri 瓦片不对齐，全球视图强制使用轮廓底图
+    const tileLayer: TileLayer | null = isGlobal || layer === 'outline' ? null : layer;
     // 瓦片全部不可用时回退到轮廓配色，保证省界在任何网络条件下都清晰可见
     const tileFallback = tileLayer !== null && failedTiles.size >= TILES[tileLayer].length;
     const tileStrokes = tileLayer !== null && !tileFallback;
@@ -266,12 +308,11 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                 style={{ display: 'block' }}
                 onMouseLeave={() => setHover(null)}
             >
-                {/* 瓦片层：背景之上、省界之下，按主图区域裁剪，失败瓦片逐个隐藏 */}
-                {tileLayer && (
-                    <defs>
-                        <clipPath id={clipId}><rect x={0} y={0} width={WIDTH} height={HEIGHT} /></clipPath>
-                    </defs>
-                )}
+                {/* 画布裁剪：瓦片层与事件散点共用，任何视图都不会溢出画布 */}
+                <defs>
+                    <clipPath id={clipId}><rect x={0} y={0} width={WIDTH} height={HEIGHT} /></clipPath>
+                </defs>
+                {/* 瓦片层：仅中国视图启用，背景之上、省界之下，失败瓦片逐个隐藏 */}
                 {tileLayer && (
                     <g clipPath={`url(#${clipId})`}>
                         <g transform={`translate(${TILE_TX} ${TILE_TY}) scale(${TILE_S})`}>
@@ -292,20 +333,49 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                     </g>
                 )}
 
-                {/* 经纬网：轻量参考线，营造指挥沙盘底图观感 */}
-                {[80, 90, 100, 110, 120, 130].map((lng) => {
-                    const [x1, y1] = projectMain(lng, MAIN_BOUNDS.minLat);
-                    const [x2, y2] = projectMain(lng, MAIN_BOUNDS.maxLat);
-                    return <line key={`lng-${lng}`} x1={x1} y1={y1} x2={x2} y2={y2} stroke="#F3F4F6" strokeWidth={0.8} strokeDasharray="4 6" />;
-                })}
-                {[20, 30, 40, 50].map((lat) => {
-                    const [x1, y1] = projectMain(MAIN_BOUNDS.minLng, lat);
-                    const [x2, y2] = projectMain(MAIN_BOUNDS.maxLng, lat);
-                    return <line key={`lat-${lat}`} x1={x1} y1={y1} x2={x2} y2={y2} stroke="#F3F4F6" strokeWidth={0.8} strokeDasharray="4 6" />;
-                })}
+                {/* 经纬网：中国视图为 10° 参考线，全球视图为每 30° 的淡网格与刻度 */}
+                {isGlobal ? (
+                    <g className="geo-map-graticule">
+                        {GRATICULE_LNGS.map((lng) => {
+                            const [x1, y1] = projectGlobal(lng, GLOBAL_BOUNDS.minLat);
+                            const [x2, y2] = projectGlobal(lng, GLOBAL_BOUNDS.maxLat);
+                            return (
+                                <g key={`global-lng-${lng}`}>
+                                    <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="#E8EDF2" strokeWidth={0.8} strokeDasharray="4 6" />
+                                    {lng > GLOBAL_BOUNDS.minLng && lng < GLOBAL_BOUNDS.maxLng && (
+                                        <text x={x1} y={HEIGHT - 6} textAnchor="middle" fontSize={9} fill="#9CA3AF">{degreeLabel(lng, 'lng')}</text>
+                                    )}
+                                </g>
+                            );
+                        })}
+                        {GRATICULE_LATS.map((lat) => {
+                            const [x1, y1] = projectGlobal(GLOBAL_BOUNDS.minLng, lat);
+                            const [x2, y2] = projectGlobal(GLOBAL_BOUNDS.maxLng, lat);
+                            return (
+                                <g key={`global-lat-${lat}`}>
+                                    <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="#E8EDF2" strokeWidth={0.8} strokeDasharray="4 6" />
+                                    <text x={6} y={y1 - 4} fontSize={9} fill="#9CA3AF">{degreeLabel(lat, 'lat')}</text>
+                                </g>
+                            );
+                        })}
+                    </g>
+                ) : (
+                    <>
+                        {[80, 90, 100, 110, 120, 130].map((lng) => {
+                            const [x1, y1] = project(lng, MAIN_BOUNDS.minLat);
+                            const [x2, y2] = project(lng, MAIN_BOUNDS.maxLat);
+                            return <line key={`lng-${lng}`} x1={x1} y1={y1} x2={x2} y2={y2} stroke="#F3F4F6" strokeWidth={0.8} strokeDasharray="4 6" />;
+                        })}
+                        {[20, 30, 40, 50].map((lat) => {
+                            const [x1, y1] = project(MAIN_BOUNDS.minLng, lat);
+                            const [x2, y2] = project(MAIN_BOUNDS.maxLng, lat);
+                            return <line key={`lat-${lat}`} x1={x1} y1={y1} x2={x2} y2={y2} stroke="#F3F4F6" strokeWidth={0.8} strokeDasharray="4 6" />;
+                        })}
+                    </>
+                )}
 
-                {/* 省级行政区轮廓 */}
-                {provincePaths.map((province) => (
+                {/* 省级行政区轮廓：按当前视图的 projector 投影 */}
+                {currentProvincePaths.map((province) => (
                     <path
                         key={province.name}
                         d={province.d}
@@ -319,60 +389,84 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                     </path>
                 ))}
 
-                {/* 南海诸岛缩略图 */}
-                <g>
-                    <rect x={INSET_BOX.x} y={INSET_BOX.y} width={INSET_BOX.w} height={INSET_BOX.h} fill="#FFFFFF" stroke="#E5E7EB" strokeWidth={1} />
-                    {southSeaPath && <path d={southSeaPath} fill="#F3F4F6" stroke="#CBD5E1" strokeWidth={0.6} />}
-                    <text x={INSET_BOX.x + INSET_BOX.w / 2} y={INSET_BOX.y + INSET_BOX.h - 8} textAnchor="middle" fontSize={10} fill="#9CA3AF">南海诸岛</text>
-                </g>
+                {/* 南海诸岛缩略图：仅中国视图显示 */}
+                {!isGlobal && (
+                    <g>
+                        <rect x={INSET_BOX.x} y={INSET_BOX.y} width={INSET_BOX.w} height={INSET_BOX.h} fill="#FFFFFF" stroke="#E5E7EB" strokeWidth={1} />
+                        {southSeaPath && <path d={southSeaPath} fill="#F3F4F6" stroke="#CBD5E1" strokeWidth={0.6} />}
+                        <text x={INSET_BOX.x + INSET_BOX.w / 2} y={INSET_BOX.y + INSET_BOX.h - 8} textAnchor="middle" fontSize={10} fill="#9CA3AF">南海诸岛</text>
+                    </g>
+                )}
 
-                {/* 事件散点：颜色代表风险等级，半径代表热度 */}
-                {drawn.map(({ point, x, y, r, color }) => {
-                    const isActive = String(point.id) === String(activeId);
-                    return (
-                        <g key={point.id}>
-                            {isActive && <circle cx={x} cy={y} r={r + 7} fill="none" stroke={color} strokeWidth={1.5} opacity={0.7} />}
-                            <circle
-                                cx={x}
-                                cy={y}
-                                r={r}
-                                fill={color}
-                                fillOpacity={0.78}
-                                stroke="#FFFFFF"
-                                strokeWidth={isActive ? 2 : 1.2}
-                                style={{ cursor: onSelect ? 'pointer' : 'default' }}
-                                onMouseMove={(e) => showHover(point, e.clientX, e.clientY)}
-                                onMouseLeave={() => setHover(null)}
-                                onClick={() => onSelect?.(point)}
-                            >
-                                <title>{point.title}</title>
-                            </circle>
-                        </g>
-                    );
-                })}
+                {/* 事件散点：颜色代表风险等级，半径代表热度，统一裁剪到画布 */}
+                <g clipPath={`url(#${clipId})`}>
+                    {drawn.map(({ point, x, y, r, color }) => {
+                        const isActive = String(point.id) === String(activeId);
+                        return (
+                            <g key={point.id}>
+                                {isActive && <circle cx={x} cy={y} r={r + 7} fill="none" stroke={color} strokeWidth={1.5} opacity={0.7} />}
+                                <circle
+                                    cx={x}
+                                    cy={y}
+                                    r={r}
+                                    fill={color}
+                                    fillOpacity={0.78}
+                                    stroke="#FFFFFF"
+                                    strokeWidth={isActive ? 2 : 1.2}
+                                    style={{ cursor: onSelect ? 'pointer' : 'default' }}
+                                    onMouseMove={(e) => showHover(point, e.clientX, e.clientY)}
+                                    onMouseLeave={() => setHover(null)}
+                                    onClick={() => onSelect?.(point)}
+                                >
+                                    <title>{point.title}</title>
+                                </circle>
+                            </g>
+                        );
+                    })}
+                </g>
             </svg>
 
-            {/* 图层切换：右上角，避开左上角图例与主要事件落点 */}
+            {/* 视图 / 图层切换：右上角成组排布，图例固定在左下角，互不遮挡 */}
             <div className="geo-map-layer-control">
-                <div className="geo-map-layer-switch" data-layer={layer} role="group" aria-label="地图图层">
+                {showScopeSwitch && (
+                    <div className="geo-map-scope-switch" data-scope={viewScope} role="group" aria-label="地图视图">
+                        <span className="geo-map-layer-caption">视图</span>
+                        {SCOPE_OPTIONS.map((option) => (
+                            <button
+                                key={option.value}
+                                type="button"
+                                className={`geo-map-scope-btn${viewScope === option.value ? ' is-active' : ''}`}
+                                aria-pressed={viewScope === option.value}
+                                onClick={() => setViewScope(option.value)}
+                            >
+                                {option.label}
+                            </button>
+                        ))}
+                    </div>
+                )}
+                <div className="geo-map-layer-switch" data-layer={effectiveLayer} role="group" aria-label="地图图层">
                     <span className="geo-map-layer-caption">图层</span>
                     {LAYER_OPTIONS.map((option) => (
                         <button
                             key={option.value}
                             type="button"
-                            className={`geo-map-layer-btn${layer === option.value ? ' is-active' : ''}`}
-                            aria-pressed={layer === option.value}
+                            className={`geo-map-layer-btn${effectiveLayer === option.value ? ' is-active' : ''}`}
+                            aria-pressed={effectiveLayer === option.value}
+                            disabled={isGlobal}
+                            title={isGlobal ? '全球视图暂用轮廓底图' : undefined}
                             onClick={() => setLayer(option.value)}
                         >
                             {option.label}
                         </button>
                     ))}
                 </div>
-                {tileLayer && failedTiles.size > 0 && (
+                {isGlobal ? (
+                    <div className="geo-map-layer-status">全球视图暂用轮廓底图</div>
+                ) : (tileLayer && failedTiles.size > 0 && (
                     <div className="geo-map-layer-status">
                         {tileFallback ? '影像瓦片不可用 · 已回退行政轮廓' : '部分瓦片不可用 · 已保留行政轮廓'}
                     </div>
-                )}
+                ))}
             </div>
 
             {/* 悬浮信息卡 */}
@@ -400,8 +494,8 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
 
             {/* 图例 */}
             {showLegend && (
-                <div style={{
-                    position: 'absolute', left: Math.max(12, mapLeft + 12), top: 12, padding: '10px 12px',
+                <div className="geo-map-legend" style={{
+                    position: 'absolute', left: Math.max(12, mapLeft + 12), bottom: 12, padding: '10px 12px',
                     background: 'rgba(255,255,255,0.92)', border: '1px solid #E5E7EB', borderRadius: 4,
                     fontSize: 11, color: '#6B7280', pointerEvents: 'none',
                 }}>

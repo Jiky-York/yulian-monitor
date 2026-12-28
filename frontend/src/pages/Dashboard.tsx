@@ -10,7 +10,7 @@ import type { StatsResponse, CrawlerStatusResponse } from '../api/client';
 import { useAuthStore } from '../store/auth';
 import {
     Globe, Clock, TrendingUp, Cpu, Search, Activity, AlertTriangle,
-    Map as MapIcon, Radio, Database, ShieldCheck, Layers
+    Map as MapIcon, Radio, Database, ShieldCheck, Layers, Info
 } from 'lucide-react';
 import {
     XAxis, YAxis, Tooltip, ResponsiveContainer,
@@ -112,6 +112,17 @@ function successRate(source: MetricsSource) {
     return requests > 0 ? (Number(source.success ?? 0) / requests) * 100 : 0;
 }
 
+// /api/analysis/geo?scope=global&limit=1000 的 summary 真实口径
+interface GeoSummary {
+    total?: number;
+    domestic?: number;
+    overseas?: number;
+    provinces?: number;
+    high_risk?: number;
+    events_scanned?: number;
+    events_total?: number;
+}
+
 // /api/events 的真实事件条目：简短中文标题、7 类重分类与 Wikimedia 类别示意图
 interface FeedEvent {
     id: number | string;
@@ -188,6 +199,7 @@ export default function Dashboard() {
     const [warningStats, setWarningStats] = useState<any>(null);
     const [recentEvents, setRecentEvents] = useState<FeedEvent[]>([]);
     const [geoPoints, setGeoPoints] = useState<GeoPoint[]>([]);
+    const [geoSummary, setGeoSummary] = useState<GeoSummary | null>(null);
     const [monitorStatus, setMonitorStatus] = useState<MonitorStatus | null>(null);
     const [metrics, setMetrics] = useState<CrawlerMetrics | null>(null);
     const [loading, setLoading] = useState(true);
@@ -219,7 +231,7 @@ export default function Dashboard() {
                 // 兼容 skip/limit 与 page/page_size 两种参数形态，返回均为 data.items
                 apiClient.get('/api/events', { params: { page: 1, page_size: 6, skip: 0, limit: 6 } })
                     .catch(() => ({ data: { success: false } })),
-                apiClient.get('/api/analysis/geo').catch(() => ({ data: { success: false } })),
+                apiClient.get('/api/analysis/geo?scope=global&limit=1000').catch(() => ({ data: { success: false } })),
                 apiClient.get('/api/monitor/status').catch(() => ({ data: { success: false } })),
                 apiClient.get('/api/crawler/metrics').catch(() => ({ data: { success: false } })),
             ]);
@@ -232,6 +244,8 @@ export default function Dashboard() {
             }
             setGeoPoints(geoRes.data.success && Array.isArray(geoRes.data.data?.points)
                 ? geoRes.data.data.points as GeoPoint[] : []);
+            setGeoSummary(geoRes.data.success && geoRes.data.data?.summary
+                ? geoRes.data.data.summary as GeoSummary : null);
             setMonitorStatus(monitorRes.data.success && monitorRes.data.data
                 ? monitorRes.data.data as MonitorStatus : null);
             setMetrics(metricsRes.data.success && metricsRes.data.data
@@ -314,14 +328,25 @@ export default function Dashboard() {
                     <div className="panel cockpit-main cockpit-map">
                         <div className="panel-header">
                             <h3 className="panel-title"><MapIcon size={16} strokeWidth={2} />全局态势地图</h3>
-                            <span className="map-layer-hint"><Layers size={13} strokeWidth={1.8} />图层切换：行政轮廓 / 卫星影像 / 地形晕渲（地图右上角控件）</span>
+                            <span className="map-layer-hint"><Layers size={13} strokeWidth={1.8} />视图 / 图层切换：地图右上角控件（全球视图暂用轮廓底图）</span>
                             <button className="link-btn" onClick={() => navigate('/map')}>查看大图 →</button>
+                        </div>
+                        <div className="geo-caliber geo-map-caliber">
+                            <Info size={13} strokeWidth={1.8} />
+                            <span>
+                                地理标注事件 <strong>{geoSummary ? Number(geoSummary.total ?? 0).toLocaleString() : '—'}</strong>
+                                {geoSummary
+                                    ? ` · 已扫描 ${Number(geoSummary.events_scanned ?? 0).toLocaleString()} / 全库 ${Number(geoSummary.events_total ?? 0).toLocaleString()} 个事件`
+                                    : ' · 扫描口径随接口返回'}
+                                ；落点只来自真实中文地名或官方速报正文的真实经纬度，未标注事件不会凭空造点。
+                            </span>
                         </div>
                         <div className="panel-body flush">
                             <GeoMap
                                 points={geoPoints}
                                 height={420}
                                 showLegend
+                                scope="global"
                                 onSelect={(point) => navigate(`/events/${point.id}`)}
                             />
                         </div>
