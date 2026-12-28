@@ -1,6 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { MapPin } from 'lucide-react';
 import chinaGeoText from '../assets/china.geo.json?raw';
+// 真实 Natural Earth 1:110m 陆地轮廓（world-atlas land-110m 解码后精简到两位小数）
+import worldGeoText from '../assets/world.geo.json?raw';
 import './GeoMap.css';
 
 // ── 事件地理标注点（与 /api/analysis/geo 返回结构一致）──────────────
@@ -124,6 +126,7 @@ function buildPath(rings: number[][][], project: Projector): string {
 
 // 轮廓数据只在模块加载时计算一次，避免每次渲染重复遍历两万多个坐标点
 const geo = JSON.parse(chinaGeoText) as GeoCollection;
+const worldLand = JSON.parse(worldGeoText) as { type: string; coordinates: number[][][][] };
 const projectMain = createProjector(MAIN_BOUNDS, { x: 0, y: 0, w: WIDTH, h: HEIGHT });
 const projectGlobal = createProjector(GLOBAL_BOUNDS, { x: 0, y: 0, w: WIDTH, h: HEIGHT });
 const projectInset = createProjector(INSET_BOUNDS, INSET_BOX);
@@ -184,6 +187,8 @@ const provincePathSet = (project: Projector) => geo.features
 // 两套视图的省界同样只在模块加载时投影一次；全球视图下中国轮廓自然缩小
 const provincePaths = provincePathSet(projectMain);
 const provincePathsGlobal = provincePathSet(projectGlobal);
+// 全球视图的真实陆地轮廓：提供洲际参照，避免境外落点漂在空白画布上
+const worldLandPath = buildPath(worldLand.coordinates.flat(), projectGlobal);
 // 缩略图同时放入南海断续线与海南省的南海诸岛，避免主图把南部岛礁裁掉
 const southSeaPath = geo.features
     .filter((feature) => !feature.properties.name || feature.properties.name === '海南省')
@@ -374,6 +379,19 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                     </>
                 )}
 
+                {/* 全球视图的真实陆地轮廓：位于经纬网之上、中国省界之下 */}
+                {isGlobal && (
+                    <path
+                        d={worldLandPath}
+                        fill="#EDF1F5"
+                        stroke="#CBD5E1"
+                        strokeWidth={0.8}
+                        fillRule="evenodd"
+                        pointerEvents="none"
+                        clipPath={`url(#${clipId})`}
+                    />
+                )}
+
                 {/* 省级行政区轮廓：按当前视图的 projector 投影 */}
                 {currentProvincePaths.map((province) => (
                     <path
@@ -381,8 +399,8 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                         d={province.d}
                         fill={tileStrokes
                             ? (highlighted.has(province.name) ? 'rgba(255,255,255,0.20)' : 'rgba(255,255,255,0.03)')
-                            : (highlighted.has(province.name) ? '#E2E8F0' : '#F3F4F6')}
-                        stroke={tileStrokes ? 'rgba(255,255,255,0.80)' : '#CBD5E1'}
+                            : (highlighted.has(province.name) ? '#CBD5E1' : (isGlobal ? '#DDE6EF' : '#F3F4F6'))}
+                        stroke={tileStrokes ? 'rgba(255,255,255,0.80)' : (isGlobal ? '#94A3B8' : '#CBD5E1')}
                         strokeWidth={tileStrokes ? 0.9 : 0.8}
                     >
                         <title>{province.name}</title>
@@ -495,9 +513,7 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
             {/* 图例 */}
             {showLegend && (
                 <div className="geo-map-legend" style={{
-                    position: 'absolute', left: Math.max(12, mapLeft + 12), bottom: 12, padding: '10px 12px',
-                    background: 'rgba(255,255,255,0.92)', border: '1px solid #E5E7EB', borderRadius: 4,
-                    fontSize: 11, color: '#6B7280', pointerEvents: 'none',
+                    position: 'absolute', left: Math.max(12, mapLeft + 12), top: 12,
                 }}>
                     <div style={{ fontWeight: 700, color: '#111827', marginBottom: 6 }}>风险等级 / 热度</div>
                     {Object.entries(RISK_LABELS).map(([level, label]) => (

@@ -1450,6 +1450,8 @@ tbody td {
   margin-bottom: 20px;
 }
 .page-heading h1 { font-size: 24px; font-weight: 700; color: var(--gray-900); margin-bottom: 4px; }
+.dash-heading-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: flex-end; }
+.dash-heading-actions .panel-subtitle { max-width: 320px; text-align: right; line-height: 1.5; }
 .page-heading p { font-size: 13px; color: var(--text-secondary); }
 .section-label {
   display: flex;

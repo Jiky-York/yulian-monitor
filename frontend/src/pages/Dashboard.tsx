@@ -10,7 +10,7 @@ import type { StatsResponse, CrawlerStatusResponse } from '../api/client';
 import { useAuthStore } from '../store/auth';
 import {
     Globe, Clock, TrendingUp, Cpu, Search, Activity, AlertTriangle,
-    Map as MapIcon, Radio, Database, ShieldCheck, Layers, Info
+    Map as MapIcon, Radio, Database, ShieldCheck, Layers, Info, RefreshCw
 } from 'lucide-react';
 import {
     XAxis, YAxis, Tooltip, ResponsiveContainer,
@@ -121,6 +121,7 @@ interface GeoSummary {
     high_risk?: number;
     events_scanned?: number;
     events_total?: number;
+    points_available?: number;
 }
 
 // /api/events 的真实事件条目：简短中文标题、7 类重分类与 Wikimedia 类别示意图
@@ -206,6 +207,9 @@ export default function Dashboard() {
     const [triggerKw, setTriggerKw] = useState('');
     const [triggerPlatform, setTriggerPlatform] = useState('all');
     const [triggering, setTriggering] = useState(false);
+    // 一键更新：把「巡检热榜 + 同步公开源」两步合成一次点击，省去手工调接口
+    const [updating, setUpdating] = useState(false);
+    const [updateMsg, setUpdateMsg] = useState('');
     // 高热事件出现时由数据流状态条把 30 秒刷新加速到实时间隔，回落后恢复
     const [refreshMs, setRefreshMs] = useState(30_000);
     const [streamMode, setStreamMode] = useState<StreamMode>('polling');
@@ -277,6 +281,28 @@ export default function Dashboard() {
         }
     };
 
+    const handleOneClickUpdate = async () => {
+        if (updating) return;
+        setUpdating(true);
+        setUpdateMsg('正在巡检热榜并同步公开源…');
+        try {
+            const checkRes = await apiClient.post('/api/monitor/check');
+            const syncRes = await apiClient.post('/api/crawler/public-sync', {});
+            const check = checkRes.data?.data ?? {};
+            const sync = syncRes.data?.data ?? {};
+            if (sync.skipped) {
+                setUpdateMsg('同步进行中，热榜已巡检；稍后数据会自动刷新');
+            } else {
+                setUpdateMsg(`已巡检 ${Number(check.topics ?? 0)} 个热搜话题，入库 ${Number(sync.saved ?? 0)} 条真实内容`);
+            }
+            fetchData();
+        } catch {
+            setUpdateMsg('一键更新暂不可用，请稍后重试');
+        } finally {
+            setUpdating(false);
+        }
+    };
+
     if (loading) {
         return (
             <Layout>
@@ -302,10 +328,18 @@ export default function Dashboard() {
                         <h1>灾害应急管理决策平台</h1>
                         <p>多源异构数据采集 · 智能可信度量化 · 地理叙事构建 · 分级响应决策</p>
                     </div>
-                    <span className="panel-subtitle">
-                        {streamMode === 'realtime' && <span className="stream-live-dot" style={{ marginRight: 8, verticalAlign: 'middle' }} />}
-                        数据每 {refreshMs / 1_000} 秒自动同步{streamMode === 'realtime' ? ' · 实时态' : ''}
-                    </span>
+                    <div className="dash-heading-actions">
+                        <button className="btn btn-outline" disabled={updating} onClick={handleOneClickUpdate}
+                            title="一次点击完成热榜巡检与公开源同步" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <RefreshCw size={14} strokeWidth={1.8} />{updating ? '更新中…' : '一键更新数据'}
+                        </button>
+                        <span className="panel-subtitle">
+                            {updateMsg || <>
+                                {streamMode === 'realtime' && <span className="stream-live-dot" style={{ marginRight: 8, verticalAlign: 'middle' }} />}
+                                数据每 {refreshMs / 1_000} 秒自动同步{streamMode === 'realtime' ? ' · 实时态' : ''}
+                            </>}
+                        </span>
+                    </div>
                 </div>
 
                 {/* ── ① 顶部 KPI 条：核心指标紧凑横向排列 ── */}
@@ -336,9 +370,9 @@ export default function Dashboard() {
                             <span>
                                 地理标注事件 <strong>{geoSummary ? Number(geoSummary.total ?? 0).toLocaleString() : '—'}</strong>
                                 {geoSummary
-                                    ? ` · 已扫描 ${Number(geoSummary.events_scanned ?? 0).toLocaleString()} / 全库 ${Number(geoSummary.events_total ?? 0).toLocaleString()} 个事件`
+                                    ? ` · 全库扫描 ${Number(geoSummary.events_scanned ?? 0).toLocaleString()} 个事件，有真实落点 ${Number(geoSummary.points_available ?? geoSummary.total ?? 0).toLocaleString()} 个`
                                     : ' · 扫描口径随接口返回'}
-                                ；落点只来自真实中文地名或官方速报正文的真实经纬度，未标注事件不会凭空造点。
+                                ；落点只来自真实经纬度或中文地名，境内/境外按真实省级边界判定，未标注不造点。
                             </span>
                         </div>
                         <div className="panel-body flush">

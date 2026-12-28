@@ -63,6 +63,8 @@ class Settings(BaseSettings):
         "地震,暴雨,洪水,台风,滑坡,泥石流,火灾,内涝,暴雪,干旱,塌方,海啸,高温,寒潮,山火,灾情,应急,救援",
         env="MONITOR_KEYWORDS",
     )
+    # all=所有话题热搜均可触发采集；disaster=仅限灾害词命中（旧行为）
+    monitor_topic_scope: str = Field("all", env="MONITOR_TOPIC_SCOPE")
     # 数据流监控：常规定时更新间隔（秒）；高热事件超阈值后自动转为实时更新
     stream_poll_interval: int = Field(30, env="STREAM_POLL_INTERVAL")
     stream_realtime_interval: int = Field(3, env="STREAM_REALTIME_INTERVAL")

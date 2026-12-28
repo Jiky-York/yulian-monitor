@@ -12,7 +12,7 @@
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from crawler.http_client import HttpFetcher
@@ -21,6 +21,10 @@ from utils.datetime_utils import now_bjt
 logger = logging.getLogger("MonitoringCrawler")
 
 DEFAULT_OFFICIAL_SOURCES: List[Dict[str, Any]] = [
+    # 境内权威公开预警：中央气象台预警信号列表，标题自带真实中文地名与发布时间
+    {"name": "中央气象台气象预警", "platform": "官方", "type": "nmc_alarm",
+     "url": "https://www.nmc.cn/rest/findAlarm?pageNo=1&pageSize=100",
+     "enabled": True, "bulk": True},
     {"name": "中国地震台网速报", "platform": "官方", "type": "earthquake",
      "url": "https://news.ceic.ac.cn/ajax/console/last30", "enabled": False},
     {"name": "中国天气网城市天气", "platform": "官方", "type": "weather",
@@ -177,7 +181,7 @@ class OfficialSourceClient:
 
     def _load_json(self, url: str, kind: str) -> Tuple[Optional[Any], Optional[str]]:
         """取结构化 JSON：新源对 content-type 与 BOM 做容错，旧源保持 get_json 行为。"""
-        if kind in ("usgs", "eonet"):
+        if kind in ("usgs", "eonet", "nmc_alarm"):
             # EONET 的 content-type 是 application/rss+xml，但 body 实际是 JSON；
             # get_content 一次请求给出 payload/text 双视图，再用 json.loads 兜底。
             get_content = getattr(self.fetcher, "get_content", None)
@@ -317,6 +321,54 @@ class OfficialSourceClient:
                 continue
         return topics, articles
 
+    def _parse_nmc_alarms(self, payload: Any, source: Dict[str, Any],
+                          max_results: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """中央气象台预警信号 -> 每条预警一篇中文通报 + 最多 50 条热点信号。
+
+        只取接口返回的真实 alertid / issuetime / title / url；标题自带省县地名，
+        正文含「预警」保证本地相关性规则通过，不补充或推测任何坐标。
+        """
+        page = (payload.get("data") or {}).get("page") if isinstance(payload, dict) else None
+        rows = page.get("list") if isinstance(page, dict) else None
+        if not isinstance(rows, list):
+            return [], []
+        topics: List[Dict[str, Any]] = []
+        articles: List[Dict[str, Any]] = []
+        limit = _limit(max_results)
+        name = _text(source.get("name"))
+        for row in rows:
+            if len(articles) >= limit:
+                break
+            if not isinstance(row, dict):
+                continue
+            title = _text(row.get("title"))
+            issued = _text(row.get("issuetime"))
+            alert_id = _text(row.get("alertid"))
+            if not title:
+                continue
+            url = _text(row.get("url"))
+            if url.startswith("/"):
+                url = "https://www.nmc.cn" + url
+            elif not url and alert_id:
+                url = "https://www.nmc.cn/publish/alarm/%s.html" % alert_id
+            content = "官方气象预警：%s（发布时间 %s 北京时间）" % (title, issued or "未提供")
+            keyword = title[:64]
+            # 入库时间统一为 UTC 字符串，与 USGS / EONET 速报保持同一口径
+            publish_time = ""
+            try:
+                bjt = datetime.strptime(issued, "%Y/%m/%d %H:%M")
+                publish_time = (bjt - timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+            except (ValueError, TypeError):
+                pass
+            articles.append(self._article("官方", content, keyword, name, url, publish_time))
+            if len(topics) < 50:
+                topics.append({
+                    "platform": "官方", "keyword": keyword, "heat": 12000.0,
+                    "rank": len(topics) + 1, "url": url,
+                    "source": "official", "signal": "nmc_alarm",
+                })
+        return topics, articles
+
     def collect(self, keyword: str = "", max_results: int = 10, bulk: bool = False
                 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
         """返回 (热点信号, 文章, 错误原因)。热点信号可参与阈值监控。
@@ -359,6 +411,8 @@ class OfficialSourceClient:
                     new_topics, new_articles = self._parse_usgs_geojson(payload, source, max_results)
                 elif kind == "eonet":
                     new_topics, new_articles = self._parse_eonet_events(payload, source, max_results)
+                elif kind == "nmc_alarm":
+                    new_topics, new_articles = self._parse_nmc_alarms(payload, source, max_results)
                 else:
                     new_topics, new_articles = [], []
             except Exception as exc:

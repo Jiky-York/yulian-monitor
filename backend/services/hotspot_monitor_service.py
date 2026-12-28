@@ -1,9 +1,11 @@
 """
-热点流量阈值监控：流量超阈值 + 命中灾害关键词 -> 自动发起一次定向采集。
+热点流量阈值监控：流量超阈值 -> 自动发起一次定向采集。
 
 这是「优化数据爬取方式」的核心：不再定时盲爬，而是先用轻量 HTTP 请求读取
 各平台热榜/官方速报，计算流量指数（平台热度 + 增长加速度 + 排名加成），
-只有超过阈值且属于灾害主题时才触发一次真正的关键词采集，减少无效请求。
+并按确定性规则给每个热搜打上中文话题分类；只有超过阈值才触发一次真正的
+关键词采集，减少无效请求。MONITOR_TOPIC_SCOPE=all 时所有话题都可触发，
+设为 disaster 则退回「仅灾害词命中」的旧行为。
 
 复用 services/scheduler_service.py 的 APScheduler 调度器与
 services/crawler_service.py 的 trigger_crawl 链路，不新增数据库表。
@@ -15,6 +17,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from config import get_settings
+from services.topic_service import classify_topic, category_counts
 
 logger = logging.getLogger("MonitoringCrawler")
 
@@ -28,6 +31,7 @@ _state: Dict[str, Any] = {
     "threshold": 10000.0,
     "max_triggers": 3,
     "cooldown_minutes": 30,
+    "topic_scope": "all",
     "keywords": [],
     "last_check": None,
     "last_error": None,
@@ -47,6 +51,7 @@ def _load_settings() -> None:
     _state["max_triggers"] = max(1, int(cfg.monitor_max_triggers))
     _state["cooldown_minutes"] = max(1, int(cfg.monitor_cooldown_minutes))
     _state["keywords"] = cfg.monitor_keywords_list
+    _state["topic_scope"] = "disaster" if str(cfg.monitor_topic_scope).lower() == "disaster" else "all"
 
 
 def _pool_snapshot() -> Dict[str, Any]:
@@ -69,6 +74,8 @@ def get_status() -> Dict[str, Any]:
         "max_triggers": _state["max_triggers"],
         "cooldown_minutes": _state["cooldown_minutes"],
         "keywords": list(_state["keywords"]),
+        "topic_scope": _state["topic_scope"],
+        "topic_counts": category_counts(list(_state["hits"])),
         "last_check": _state["last_check"],
         "last_error": _state["last_error"],
         "hits": list(_state["hits"])[:20],
@@ -185,6 +192,7 @@ def check_once(force: bool = False) -> Dict[str, Any]:
                 "rank": topic.get("rank"),
                 "traffic_index": index,
                 "disaster": _disaster_match(str(topic.get("keyword") or "")),
+                "topic": classify_topic(str(topic.get("keyword") or "")),
                 "over_threshold": index >= float(_state["threshold"]),
                 "source": topic.get("source", "http"),
             })
@@ -192,7 +200,9 @@ def check_once(force: bool = False) -> Dict[str, Any]:
         _state["hits"] = hits[:50]
 
         triggered: List[Dict[str, Any]] = []
-        candidates = [h for h in hits if h["over_threshold"] and h["disaster"]]
+        # 全领域模式：只按流量阈值触发；灾害模式：额外要求命中灾害词
+        candidates = [h for h in hits if h["over_threshold"]
+                      and (_state["topic_scope"] == "all" or h["disaster"])]
         # 按任务池剩余容量决定本轮可投递数量；不再因为「已有一个任务在跑」而整体中止
         pool = _pool_snapshot()
         capacity = max(0, int(pool.get("max_workers") or 0) - int(pool.get("active") or 0)) if pool \

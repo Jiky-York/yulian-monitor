@@ -94,6 +94,8 @@ _REGION_ZH = {
     "CA": "美国加州", "California": "美国加州",
     "Alaska": "美国阿拉斯加", "Hawaii": "美国夏威夷",
     "Puerto Rico": "波多黎各", "Nevada": "美国内华达",
+    # USGS 地名以「..., China」结尾时是境内速报，不能再统一标成「境外」
+    "China": "中国境内",
 }
 
 

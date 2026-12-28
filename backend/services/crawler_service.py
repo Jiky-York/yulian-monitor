@@ -243,7 +243,9 @@ OPINION_WORDS = (
     "舆情", "热点", "热议", "讨论", "传播", "关注", "通报", "事件", "话题", "舆论",
     "风暴", "山火", "灾情", "速报",
 )
-RELEVANCE_WORDS = tuple(dict.fromkeys(DISASTER_WORDS + OPINION_WORDS))
+# 热榜采集不局限于灾害：真实热搜正文带「热搜/榜单/话题」等词同样入库
+from services.topic_service import GENERAL_TOPIC_WORDS
+RELEVANCE_WORDS = tuple(dict.fromkeys(DISASTER_WORDS + OPINION_WORDS + GENERAL_TOPIC_WORDS))
 
 
 def _local_relevance_filter(results: list, keyword: str) -> list:

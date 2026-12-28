@@ -190,11 +190,16 @@ async def get_geo_distribution(
 ):
     """全局态势地图数据：按真实坐标线索给事件落点，并区分境内/境外。
 
-    坐标只来自两处：GeoUtils 省市字典命中的中文地名，或官方源文章正文里的
-    「经纬度 lon,lat」字段。没有坐标的事件只计入数量，绝不凭空造点。
-    scope=china 只返回境内落点，scope=global 返回全部；落点按热度降序最多 800 个。
+    坐标线索只来自三处：官方源文章正文的「经纬度 lon,lat」、事件标题/摘要里的
+    中文地名、关联文章正文里的中文地名（GeoUtils 省市字典）。全库扫描，没有
+    坐标线索的事件只计入数量，绝不凭空造点。境内/境外用真实省级边界判定，
+    不再用宽松外接矩形把日本、印度等邻国误标成境内。
+    scope=china 只返回境内落点，scope=global 返回全部；limit 为最多返回落点数。
     """
+    import json
     import re
+    from functools import lru_cache
+    from pathlib import Path
     from models.event import Event, EventArticle
     from utils.geo_utils import GeoUtils
 
@@ -229,8 +234,51 @@ async def get_geo_distribution(
                 best, distance = name, d
         return best if distance <= 36 else "中国境内"
 
-    # 官方结构化源（USGS/EONET）文章正文里带真实经纬度，一次 join 取出
+    @lru_cache(maxsize=1)
+    def china_rings():
+        """读取前端复用的真实省级边界（精确到四位小数），返回带外接矩形的环。"""
+        path = Path(__file__).resolve().parents[2] / "frontend" / "src" / "assets" / "china.geo.json"
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        rings = []
+        for feature in payload.get("features") or []:
+            geometry = feature.get("geometry") or {}
+            coords = geometry.get("coordinates") or []
+            polys = coords if geometry.get("type") == "MultiPolygon" else [coords]
+            for polygon in polys:
+                for ring in polygon:
+                    if len(ring) < 4:
+                        continue
+                    xs = [point[0] for point in ring]
+                    ys = [point[1] for point in ring]
+                    rings.append((min(xs), max(xs), min(ys), max(ys), ring))
+        return rings
+
+    @lru_cache(maxsize=20000)
+    def is_domestic(lng: float, lat: float) -> bool:
+        rings = china_rings()
+        if not rings:
+            return 73 <= lng <= 136 and 16 <= lat <= 55
+        for min_x, max_x, min_y, max_y, ring in rings:
+            if not (min_x <= lng <= max_x and min_y <= lat <= max_y):
+                continue
+            inside = False
+            j = len(ring) - 1
+            for i in range(len(ring)):
+                xi, yi = ring[i][0], ring[i][1]
+                xj, yj = ring[j][0], ring[j][1]
+                if (yi > lat) != (yj > lat) and lng < (xj - xi) * (lat - yi) / (yj - yi) + xi:
+                    inside = not inside
+                j = i
+            if inside:
+                return True
+        return False
+
+    # 一次 join 取全库关联文章：官方源正文的真实经纬度 + 中文地名线索
     coord_map: Dict[int, tuple] = {}
+    body_map: Dict[int, str] = {}
     coord_re = re.compile(r"经纬度\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)")
     try:
         rows = await db.execute(
@@ -238,18 +286,23 @@ async def get_geo_distribution(
             .join(Article, Article.id == EventArticle.article_id).limit(20000)
         )
         for event_id, content in rows.all():
-            if event_id in coord_map or not content:
+            if not content:
                 continue
-            found = coord_re.search(str(content))
-            if found:
-                try:
-                    coord_map[int(event_id)] = (float(found.group(1)), float(found.group(2)))
-                except (TypeError, ValueError):
-                    continue
+            eid, text = int(event_id), str(content)
+            if eid not in coord_map:
+                found = coord_re.search(text)
+                if found:
+                    try:
+                        coord_map[eid] = (float(found.group(1)), float(found.group(2)))
+                    except (TypeError, ValueError):
+                        pass
+            if eid not in body_map:
+                body_map[eid] = text[:600]
     except Exception:
         pass
 
-    result = await db.execute(select(Event).order_by(desc(Event.id)).limit(limit))
+    # 全库扫描：坐标线索可能落在老事件上，只取最新 N 个事件会把境内落点漏光
+    result = await db.execute(select(Event).limit(20000))
     events = result.scalars().all()
     events_total = (await db.execute(select(func.count(Event.id)))).scalar() or 0
 
@@ -257,7 +310,8 @@ async def get_geo_distribution(
     for event in events:
         position = coord_map.get(event.id)
         if position is None:
-            found = locate(f"{event.title or ''} {event.summary or ''} {event.category or ''}")
+            text = f"{event.title or ''} {event.summary or ''} {event.category or ''} {body_map.get(event.id, '')}"
+            found = locate(text)
             if found:
                 position = found[1]
         if position is None:
@@ -268,7 +322,7 @@ async def get_geo_distribution(
             continue
         if not (-180 <= lng <= 180 and -90 <= lat <= 90):
             continue
-        kind = "domestic" if 73 <= lng <= 136 and 16 <= lat <= 55 else "overseas"
+        kind = "domestic" if is_domestic(lng, lat) else "overseas"
         if scope == "china" and kind != "domestic":
             continue
         location = nearest_province(lng, lat) if kind == "domestic" else "境外落点"
@@ -291,9 +345,14 @@ async def get_geo_distribution(
         })
 
     risk_rank = {"critical": 3, "high": 2, "medium": 1, "low": 0}
-    points.sort(key=lambda p: (p["heat_score"], risk_rank.get(p["risk_level"], 0), p["id"]),
-                reverse=True)
-    points = points[:800]
+    order = lambda p: (p["heat_score"], risk_rank.get(p["risk_level"], 0), p["id"])
+    # 境内落点数量远少于境外，先保证境内入图，再按热度/风险取境外补齐
+    domestic_points = sorted((p for p in points if p["scope"] == "domestic"), key=order, reverse=True)
+    overseas_points = sorted((p for p in points if p["scope"] == "overseas"), key=order, reverse=True)
+    if scope == "china":
+        points = domestic_points[:limit]
+    else:
+        points = domestic_points[:limit] + overseas_points[:max(0, limit - len(domestic_points))]
 
     return {
         "success": True,
@@ -308,6 +367,7 @@ async def get_geo_distribution(
                 "high_risk": sum(1 for p in points if p["risk_level"] in ("high", "critical")),
                 "events_scanned": len(events),
                 "events_total": int(events_total),
+                "points_available": len(domestic_points) + len(overseas_points),
             },
         },
     }
@@ -645,5 +705,176 @@ async def get_event_diffusion(
             "total_points": len(points),
             "total_provinces": len({p["province"] for p in points if p["province"] != "境外落点"}),
             "range": time_range,
+        },
+    }
+
+
+# ── 话题看板与话题扩散推演：不局限于灾害，全部取真实入库文章 ──────────
+def _topic_time(value) -> str:
+    """把入库的真实时间字符串规范成 YYYY-MM-DD HH:MM:SS；无法解析返回空串。"""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M"):
+        try:
+            from datetime import datetime as _dt
+            return _dt.strptime(raw[:19], fmt).strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+    try:
+        from datetime import datetime as _dt, timezone as _tz
+        dt = _dt.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(_tz.utc).replace(tzinfo=None)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError):
+        return ""
+
+
+async def _topic_rows(db: AsyncSession, limit: int) -> List[Dict]:
+    """真实文章 -> (话题分类, 平台, 关键词, 时间, 互动量) 行，供看板/推演复用。"""
+    from services.topic_service import classify_topic
+    rows = await db.execute(select(Article).order_by(desc(Article.id)).limit(limit))
+    out: List[Dict] = []
+    for article in rows.scalars().all():
+        keyword = str(article.keyword or "").strip()
+        content = str(article.content or "")
+        out.append({
+            "topic": classify_topic(f"{keyword} {content}"),
+            "platform": str(article.platform or "未标注"),
+            "keyword": keyword or content[:24],
+            "time": _topic_time(article.publish_time) or _topic_time(article.crawl_time)
+                    or _topic_time(article.created_at),
+            "heat": int(article.likes or 0) + int(article.comments or 0) + int(article.shares or 0),
+            "url": str(article.source_url or ""),
+        })
+    return out
+
+
+@router.get("/topic-board")
+async def get_topic_board(
+    limit: int = Query(1000, ge=1, le=5000),
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    """按确定性规则把真实热搜/速报分成中文话题，并给出真实平台、时间与互动量。"""
+    from services.topic_service import TOPIC_CATEGORIES
+    rows = await _topic_rows(db, limit)
+    groups: Dict[str, Dict] = {}
+    for row in rows:
+        group = groups.setdefault(row["topic"], {
+            "topic": row["topic"], "article_count": 0, "heat": 0,
+            "platforms": set(), "samples": [], "first_seen": "", "last_seen": "",
+        })
+        group["article_count"] += 1
+        group["heat"] += row["heat"]
+        group["platforms"].add(row["platform"])
+        if row["keyword"] and len(group["samples"]) < 4 and row["keyword"] not in group["samples"]:
+            group["samples"].append(row["keyword"])
+        if row["time"]:
+            if not group["first_seen"] or row["time"] < group["first_seen"]:
+                group["first_seen"] = row["time"]
+            if not group["last_seen"] or row["time"] > group["last_seen"]:
+                group["last_seen"] = row["time"]
+    topics = [{
+        "topic": g["topic"], "article_count": g["article_count"], "heat": g["heat"],
+        "platforms": sorted(g["platforms"]), "samples": g["samples"],
+        "first_seen": g["first_seen"], "last_seen": g["last_seen"],
+    } for g in groups.values()]
+    topics.sort(key=lambda t: (t["heat"], t["article_count"]), reverse=True)
+
+    # 各平台热搜榜快照：来自真实 HTTP 探测的当轮命中，与入库文章分开计口径
+    hotlist: List[Dict] = []
+    checked_at = ""
+    try:
+        from services import hotspot_monitor_service as monitor
+        state = monitor.get_status()
+        checked_at = str(state.get("last_check") or "")
+        for hit in monitor.get_topics():
+            hotlist.append({
+                "topic": hit.get("topic") or "综合话题",
+                "platform": str(hit.get("platform") or "未标注"),
+                "keyword": str(hit.get("keyword") or ""),
+                "traffic_index": float(hit.get("traffic_index") or 0),
+                "rank": int(hit.get("rank") or 0),
+                "checked_at": checked_at,
+            })
+    except Exception:
+        pass
+    return {
+        "success": True,
+        "data": {
+            "topics": topics,
+            "hotlist": hotlist,
+            "checked_at": checked_at,
+            "categories": list(TOPIC_CATEGORIES),
+            "articles_scanned": len(rows),
+        },
+    }
+
+
+@router.get("/topic-diffusion")
+async def get_topic_diffusion(
+    topic: str = Query(""),
+    steps: int = Query(12, ge=2, le=48),
+    limit: int = Query(2000, ge=1, le=5000),
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    """某个话题的真实跨平台扩散：按真实发布时间切片，累计平台与互动量。
+
+    不推测任何话题、平台和时间；时间切片边界由该话题真实最早/最晚时间等分得到。
+    """
+    from datetime import datetime as _dt, timedelta as _td
+    rows = await _topic_rows(db, limit)
+    counts = {row["topic"]: 0 for row in rows}
+    for row in rows:
+        counts[row["topic"]] = counts.get(row["topic"], 0) + 1
+    selected = topic if topic in counts else (max(counts, key=counts.get) if counts else "")
+    items = [r for r in rows if r["topic"] == selected and r["time"]]
+    items.sort(key=lambda r: r["time"])
+    if not items:
+        return {"success": True, "data": {
+            "topic": selected, "steps": [], "total_articles": 0,
+            "platforms": [], "topics": sorted(counts), "range": {"start": "", "end": ""},
+        }}
+    start = _dt.strptime(items[0]["time"], "%Y-%m-%d %H:%M:%S")
+    end = _dt.strptime(items[-1]["time"], "%Y-%m-%d %H:%M:%S")
+    if end <= start:
+        end = start + _td(minutes=1)
+    span = (end - start) / steps
+    seen_platforms: set = set()
+    out: List[Dict] = []
+    for i in range(steps):
+        lo = start + span * i
+        hi = start + span * (i + 1)
+        slice_rows = [r for r in items
+                      if lo <= _dt.strptime(r["time"], "%Y-%m-%d %H:%M:%S") < hi or
+                      (i == steps - 1 and _dt.strptime(r["time"], "%Y-%m-%d %H:%M:%S") == end)]
+        new_platforms = sorted({r["platform"] for r in slice_rows} - seen_platforms)
+        seen_platforms.update(r["platform"] for r in slice_rows)
+        keywords: List[str] = []
+        for r in slice_rows:
+            if r["keyword"] and r["keyword"] not in keywords:
+                keywords.append(r["keyword"])
+            if len(keywords) >= 3:
+                break
+        out.append({
+            "index": i,
+            "start": lo.strftime("%Y-%m-%d %H:%M:%S"),
+            "end": hi.strftime("%Y-%m-%d %H:%M:%S"),
+            "label": "%s ~ %s" % (lo.strftime("%m-%d %H:%M"), hi.strftime("%m-%d %H:%M")),
+            "count": len(slice_rows),
+            "heat": sum(r["heat"] for r in slice_rows),
+            "new_platforms": new_platforms,
+            "platforms": sorted(seen_platforms),
+            "keywords": keywords,
+        })
+    return {
+        "success": True,
+        "data": {
+            "topic": selected, "steps": out, "total_articles": len(items),
+            "platforms": sorted(seen_platforms), "topics": sorted(counts),
+            "range": {"start": items[0]["time"], "end": items[-1]["time"]},
         },
     }

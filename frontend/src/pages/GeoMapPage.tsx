@@ -18,6 +18,7 @@ interface GeoSummary {
     high_risk: number;
     events_scanned: number;
     events_total: number;
+    points_available?: number;
 }
 interface GeoResponse {
     success: boolean;
@@ -33,7 +34,7 @@ const SCOPE_OPTIONS: { value: MapScope; label: string }[] = [
     { value: 'china', label: '中国' },
     { value: 'global', label: '全球' },
 ];
-const CALIBER_TEXT = '落点只来自真实中文地名或官方速报正文的真实经纬度，未标注事件不会凭空造点';
+const CALIBER_TEXT = '全库扫描；落点只来自官方速报正文的真实经纬度或事件与关联文章正文里的真实中文地名，境内/境外按真实省级边界判定，未标注不造点';
 
 function KpiItem({ label, value, hint, tone }: {
     label: string; value: number; hint: string; tone?: 'alert' | 'accent';
@@ -167,8 +168,9 @@ export default function GeoMapPage() {
     const active = points.find((point) => String(point.id) === String(activeId)) ?? null;
     const sortedPoints = [...points].sort((a, b) => (Number(b.heat_score) || 0) - (Number(a.heat_score) || 0));
     const visiblePoints = sortedPoints.slice(0, MAX_LIST_ITEMS);
+    const available = Number(summary.points_available ?? summary.total);
     const scanHint = summary.events_total > 0
-        ? `已扫描 ${summary.events_scanned.toLocaleString()} / 全库 ${summary.events_total.toLocaleString()} 个事件`
+        ? `全库扫描 ${summary.events_scanned.toLocaleString()} 个事件 · 有真实落点 ${available.toLocaleString()} 个`
         : '扫描口径随接口返回，暂未取到不代表无数据';
     // 省级区域为 0 时说明原因，避免页面出现无解释的 0
     const provinceText = summary.provinces > 0
@@ -208,7 +210,8 @@ export default function GeoMapPage() {
                 <div className="geo-caliber">
                     <Info size={13} strokeWidth={1.8} />
                     <span>
-                        口径说明：{CALIBER_TEXT}。当前{scope === 'global' ? '全球' : '中国'}视图，{provinceText}；未标注事件只计入数量，不生成地图圆点。
+                        口径说明：{CALIBER_TEXT}。当前{scope === 'global' ? '全球' : '中国'}视图，{provinceText}
+                        {available > summary.total ? `；落点较多，按热度展示前 ${summary.total.toLocaleString()} 个` : ''}。
                     </span>
                 </div>
 
@@ -320,8 +323,9 @@ export default function GeoMapPage() {
                                     <div
                                         key={point.id}
                                         className={`event-row geo-event-row${isActive ? ' is-active' : ''}`}
-                                        onClick={() => setActiveId(point.id)}
-                                        style={{ borderLeft: isActive ? `3px solid ${color}` : '3px solid transparent' }}
+                                        onClick={() => { setActiveId(point.id); navigate(`/events/${point.id}`); }}
+                                        title="点击查看事件详情"
+                                        style={{ borderLeft: isActive ? `3px solid ${color}` : '3px solid transparent', cursor: 'pointer' }}
                                     >
                                         <PointThumb src={point.image_url} alt={point.category || '类别示意图'} />
                                         <div className="geo-event-body">
@@ -345,9 +349,9 @@ export default function GeoMapPage() {
                                             </div>
                                             <button
                                                 className="geo-event-link"
-                                                onClick={(e) => { e.stopPropagation(); navigate(`/events/${point.id}`); }}
+                                                onClick={(e) => { e.stopPropagation(); setActiveId(point.id); }}
                                             >
-                                                查看事件详情 <ArrowRight size={12} strokeWidth={2} />
+                                                在地图中定位 <ArrowRight size={12} strokeWidth={2} />
                                             </button>
                                         </div>
                                     </div>

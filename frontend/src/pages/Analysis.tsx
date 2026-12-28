@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Layout } from '../components/Layout';
 import { TrendingUp, TrendingDown, Activity, Globe2, BarChart3 } from 'lucide-react';
 import apiClient from '../api/client';
+import { TopicDiffusion } from '../components/TopicDiffusion';
 import {
     ResponsiveContainer,
     PieChart,
@@ -211,6 +212,9 @@ export default function Analysis() {
                             </div>
                         </div>
                     </div>
+
+                    {/* 话题分类与跨平台扩散推演：不限于灾害，全部取真实入库文章 */}
+                    <TopicDiffusion days={days} />
                 </>
             )}
         </Layout>
