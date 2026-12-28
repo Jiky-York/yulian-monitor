@@ -91,4 +91,18 @@
 }
 .topic-hot-item em { font-style: normal; color: #1d4ed8; font-weight: 600; }
 .topic-hot-item b { color: #111827; font-weight: 600; }
+.topic-hot-item.is-link { text-decoration: none; cursor: pointer; }
+.topic-hot-item.is-link:hover { border-color: #93c5fd; background: #eff6ff; }
+.topic-sources { margin-top: 14px; padding-top: 12px; border-top: 1px solid #f3f4f6; }
+.topic-source-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.topic-source-link {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 9px; font-size: 11px; color: #1d4ed8;
+  background: #fff; border: 1px solid #bfdbfe; border-radius: 3px; text-decoration: none;
+}
+.topic-source-link:hover { background: #eff6ff; }
+.topic-source-kind {
+  padding: 1px 5px; font-size: 10px; color: #6b7280;
+  background: #f3f4f6; border-radius: 2px;
+}
 .topic-diffusion-foot { margin: 12px 0 0; font-size: 11px; line-height: 1.6; color: #9ca3af; }

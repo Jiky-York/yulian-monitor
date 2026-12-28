@@ -7,9 +7,21 @@ from models.article import Article
 from models.user import User
 from auth.dependencies import get_current_user
 from typing import Dict, List
+from urllib.parse import urlparse
 from utils.datetime_utils import now_bjt
 
 router = APIRouter(prefix="/api/analysis", tags=["analysis"])
+
+# 历史种子数据里的占位域名不是可访问的原文，不能作为「一键查看原文」入口
+_PLACEHOLDER_HOSTS = ("example.invalid", "example.com", "example.org", "example.net")
+
+
+def _real_source_url(value: object) -> str:
+    url = str(value or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or parsed.netloc in _PLACEHOLDER_HOSTS:
+        return ""
+    return url
 
 
 @router.get("/sentiment")
@@ -279,16 +291,21 @@ async def get_geo_distribution(
     # 一次 join 取全库关联文章：官方源正文的真实经纬度 + 中文地名线索
     coord_map: Dict[int, tuple] = {}
     body_map: Dict[int, str] = {}
+    url_map: Dict[int, str] = {}
     coord_re = re.compile(r"经纬度\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)")
     try:
         rows = await db.execute(
-            select(EventArticle.event_id, Article.content)
+            select(EventArticle.event_id, Article.content, Article.source_url)
             .join(Article, Article.id == EventArticle.article_id).limit(20000)
         )
-        for event_id, content in rows.all():
+        for event_id, content, source_url in rows.all():
             if not content:
                 continue
             eid, text = int(event_id), str(content)
+            if source_url and eid not in url_map:
+                real_url = _real_source_url(source_url)
+                if real_url:
+                    url_map[eid] = real_url
             if eid not in coord_map:
                 found = coord_re.search(text)
                 if found:
@@ -335,6 +352,7 @@ async def get_geo_distribution(
             "location": location,
             "scope": kind,
             "image_url": getattr(event, "image_url", None),
+            "source_url": url_map.get(event.id, ""),
             "category": event.category,
             "time": event.first_seen_at.isoformat() if event.first_seen_at else "",
             "risk_level": risk or "low",
@@ -797,14 +815,30 @@ async def get_topic_board(
                 "keyword": str(hit.get("keyword") or ""),
                 "traffic_index": float(hit.get("traffic_index") or 0),
                 "rank": int(hit.get("rank") or 0),
+                "url": str(hit.get("url") or ""),
                 "checked_at": checked_at,
             })
+    except Exception:
+        pass
+
+    # 数据源入口：把当前真实启用的公开接口/榜单页汇总，便于一键查看原文
+    from config import get_settings
+    from crawler.http_sources import PLATFORM_HOME
+    sources: List[Dict] = []
+    for platform, url in PLATFORM_HOME.items():
+        sources.append({"name": "%s热搜榜" % platform, "url": url, "kind": "热榜"})
+    try:
+        for item in get_settings().official_sources_list:
+            if item.get("enabled") and item.get("url"):
+                sources.append({"name": str(item.get("name") or "官方源"),
+                                "url": str(item["url"]), "kind": "官方结构化源"})
     except Exception:
         pass
     return {
         "success": True,
         "data": {
             "topics": topics,
+            "sources": sources,
             "hotlist": hotlist,
             "checked_at": checked_at,
             "categories": list(TOPIC_CATEGORIES),

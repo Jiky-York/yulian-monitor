@@ -2039,6 +2039,12 @@ tbody td {
   font-size: 11px;
 }
 .geo-event-link:hover { color: var(--gray-900); }
+.geo-source-link {
+  display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+  padding: 5px 9px; font-size: 12px; color: var(--accent-blue);
+  border: 1px solid rgba(59, 130, 246, 0.35); border-radius: var(--radius); text-decoration: none;
+}
+.geo-source-link:hover { background: rgba(59, 130, 246, 0.06); }
 
 @media (max-width: 1200px) {
   .kpi-strip.is-quad { grid-template-columns: repeat(4, minmax(0, 1fr)); }

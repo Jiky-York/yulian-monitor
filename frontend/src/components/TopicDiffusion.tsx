@@ -19,13 +19,15 @@ interface HotlistItem {
     keyword: string;
     traffic_index: number;
     rank: number;
+    url: string;
     checked_at: string;
 }
+interface SourceItem { name: string; url: string; kind: string }
 interface BoardResponse {
     success: boolean;
     data?: {
         topics?: TopicItem[]; categories?: string[]; articles_scanned?: number;
-        hotlist?: HotlistItem[]; checked_at?: string;
+        hotlist?: HotlistItem[]; sources?: SourceItem[]; checked_at?: string;
     };
 }
 interface DiffusionStep {
@@ -57,6 +59,7 @@ export function TopicDiffusion({ days }: { days: number }) {
     const [scanned, setScanned] = useState(0);
     const [hotlist, setHotlist] = useState<HotlistItem[]>([]);
     const [checkedAt, setCheckedAt] = useState('');
+    const [sources, setSources] = useState<SourceItem[]>([]);
     const [selected, setSelected] = useState('');
     const [steps, setSteps] = useState<DiffusionStep[]>([]);
     const [platforms, setPlatforms] = useState<string[]>([]);
@@ -77,6 +80,7 @@ export function TopicDiffusion({ days }: { days: number }) {
             setScanned(res.data?.data?.articles_scanned ?? 0);
             setHotlist(res.data?.data?.hotlist ?? []);
             setCheckedAt(res.data?.data?.checked_at ?? '');
+            setSources(res.data?.data?.sources ?? []);
             setSelected((prev) => (prev && list.some((t) => t.topic === prev) ? prev : (list[0]?.topic ?? '')));
             setError('');
         } catch {
@@ -233,10 +237,27 @@ export function TopicDiffusion({ days }: { days: number }) {
                                 </div>
                                 <div className="topic-hotlist-row">
                                     {hotlist.slice(0, 8).map((item, i) => (
-                                        <span key={`${item.platform}-${item.keyword}-${i}`} className="topic-hot-item">
+                                        <a key={`${item.platform}-${item.keyword}-${i}`}
+                                            className={`topic-hot-item${item.url ? ' is-link' : ''}`}
+                                            href={item.url || undefined} target="_blank" rel="noreferrer"
+                                            title={item.url ? `查看原文：${item.keyword}` : item.keyword}>
                                             <em>{item.topic}</em>{item.platform} · {item.keyword.slice(0, 16)}
                                             <b>{item.traffic_index.toFixed(0)}</b>
-                                        </span>
+                                        </a>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+
+                        {sources.length > 0 && (
+                            <div className="topic-sources">
+                                <div className="topic-spread-title">数据源入口 · 一键查看原文</div>
+                                <div className="topic-source-row">
+                                    {sources.map((item) => (
+                                        <a key={item.url} className="topic-source-link" href={item.url}
+                                            target="_blank" rel="noreferrer" title={item.url}>
+                                            <span className="topic-source-kind">{item.kind}</span>{item.name} ↗
+                                        </a>
                                     ))}
                                 </div>
                             </div>

@@ -33,13 +33,28 @@ DEFAULT_ENDPOINTS: Dict[str, Dict[str, Any]] = {
         "search": "https://m.weibo.cn/api/container/getIndex",
     },
     "抖音": {
-        "hot": "https://www.douyin.com/aweme/v1/web/hot/search/list/",
+        # 完整参数来自公开热榜聚合项目 imsyy/DailyHotApi 的 douyin 路由；缺参数时接口返回空 body
+        "hot": "https://www.douyin.com/aweme/v1/web/hot/search/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&detail_list=1",
         "search": "https://www.douyin.com/aweme/v1/web/general/search/single/",
     },
     "小红书": {
         "hot": "https://www.xiaohongshu.com/explore",
         "search": "https://www.xiaohongshu.com/search_result",
     },
+}
+
+# 官方热榜要求来源页才放行；做法与 GitHub 上 imsyy/DailyHotApi 的各平台路由一致。
+# 仅补齐浏览器正常访问就会带的 Referer，不做签名伪造或登录态复用。
+PLATFORM_HEADERS: Dict[str, Dict[str, str]] = {
+    "微博": {"Referer": "https://weibo.com/"},
+    "抖音": {"Referer": "https://www.douyin.com/"},
+    "小红书": {"Referer": "https://www.xiaohongshu.com/"},
+}
+# 榜单条目没有单条链接时，回退到该平台真实的公开榜单页，供「一键查看原文」
+PLATFORM_HOME: Dict[str, str] = {
+    "微博": "https://s.weibo.com/top/summary/",
+    "抖音": "https://www.douyin.com/hot",
+    "小红书": "https://www.xiaohongshu.com/explore",
 }
 
 _ENDPOINT_KEYS = ("hot", "search", "rss")
@@ -211,7 +226,8 @@ def _normalize_topic(item: Dict[str, Any], platform: str, rank: int) -> Optional
         "keyword": word,
         "heat": heat,
         "rank": int(_as_number(_pick(item, "position", "rank", "index", default=rank)) or rank),
-        "url": str(_pick(item, "url", "link", default="")),
+        "url": str(_pick(item, "url", "link", "mobileUrl", default="")) or PLATFORM_HOME.get(platform, ""),
+        "time": str(_pick(item, "publish_time", "event_time", "onboard_time", "timestamp", default="")),
         "source": "http",
     }
 
@@ -559,7 +575,8 @@ def _collect_rows(payload: Any, text: str, max_depth: int, max_items: int,
 # ---------------------------------------------------------------------------
 
 def _fetch_content(fetcher: HttpFetcher, url: str, params: Dict[str, Any],
-                   source: str) -> Tuple[Optional[Any], str, Optional[str], float]:
+                   source: str, headers: Optional[Dict[str, str]] = None
+                   ) -> Tuple[Optional[Any], str, Optional[str], float]:
     """返回 (payload, text, error, elapsed_ms)；兼容只有 get_json/get_text 的旧客户端。"""
     started = time.time()
     payload: Optional[Any] = None
@@ -567,12 +584,12 @@ def _fetch_content(fetcher: HttpFetcher, url: str, params: Dict[str, Any],
     err: Optional[str] = None
     try:
         if hasattr(fetcher, "get_content"):
-            payload, raw, err = fetcher.get_content(url, params=params)
+            payload, raw, err = fetcher.get_content(url, params=params, headers=headers)
             text = raw or ""
         else:
-            payload, err = fetcher.get_json(url, params=params)
+            payload, err = fetcher.get_json(url, params=params, headers=headers)
             if err:
-                raw, text_err = fetcher.get_text(url, params=params)
+                raw, text_err = fetcher.get_text(url, params=params, headers=headers)
                 if not text_err:
                     text, err = raw or "", None
     except Exception as exc:
@@ -693,7 +710,8 @@ def _collect_platforms(fetcher: HttpFetcher, names: List[str], custom: Optional[
                                                           cursor, page_size, keyword,
                                                           single_page=(page_cap == 1))
                 label = "%s[%s]" % (source, _short_url(url))
-                payload, text, err, elapsed = _fetch_content(fetcher, url, params, source)
+                payload, text, err, elapsed = _fetch_content(fetcher, url, params, source,
+                                                             PLATFORM_HEADERS.get(name))
                 if err:
                     errors.append("%s 第%d页: %s" % (label, page_index + 1, err))
                     empty_pages += 1

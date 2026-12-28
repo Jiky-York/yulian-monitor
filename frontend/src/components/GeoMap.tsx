@@ -18,6 +18,7 @@ export interface GeoPoint {
     credibility_score: number;
     scope?: 'domestic' | 'overseas';
     image_url?: string;
+    source_url?: string;
     category?: string;
     time?: string;
 }
@@ -187,8 +188,12 @@ const provincePathSet = (project: Projector) => geo.features
 // 两套视图的省界同样只在模块加载时投影一次；全球视图下中国轮廓自然缩小
 const provincePaths = provincePathSet(projectMain);
 const provincePathsGlobal = provincePathSet(projectGlobal);
-// 全球视图的真实陆地轮廓：提供洲际参照，避免境外落点漂在空白画布上
-const worldLandPath = buildPath(worldLand.coordinates.flat(), projectGlobal);
+// 全球视图的真实陆地轮廓：剔除完全落在视野外的环，减少无意义的绘制
+const worldRings = worldLand.coordinates.flat().filter((ring) => ring.some(
+    ([lng, lat]) => lng >= GLOBAL_BOUNDS.minLng && lng <= GLOBAL_BOUNDS.maxLng
+        && lat >= GLOBAL_BOUNDS.minLat && lat <= GLOBAL_BOUNDS.maxLat,
+));
+const worldLandPath = buildPath(worldRings, projectGlobal);
 // 缩略图同时放入南海断续线与海南省的南海诸岛，避免主图把南部岛礁裁掉
 const southSeaPath = geo.features
     .filter((feature) => !feature.properties.name || feature.properties.name === '海南省')
@@ -217,6 +222,7 @@ interface HoverState { point: GeoPoint; x: number; y: number }
 
 export function GeoMap({ points, height = 420, onSelect, showLegend = true, activeId = null, layer: layerProp = 'outline', scope: scopeProp = 'china', showScopeSwitch = true }: GeoMapProps) {
     const wrapRef = useRef<HTMLDivElement>(null);
+    const frameRef = useRef<HTMLDivElement>(null);
     const [hover, setHover] = useState<HoverState | null>(null);
     const [wrapWidth, setWrapWidth] = useState(WIDTH);
     const [layer, setLayer] = useState<MapLayer>(layerProp);
@@ -281,15 +287,20 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
     [points, isGlobal]);
 
     const showHover = (point: GeoPoint, clientX: number, clientY: number) => {
-        const rect = wrapRef.current?.getBoundingClientRect();
+        // 悬浮坐标与实际绘图层同一参照系，缩放/居中后不会偏移
+        const rect = frameRef.current?.getBoundingClientRect();
         if (!rect) return;
         setHover({ point, x: clientX - rect.left, y: clientY - rect.top });
     };
 
-    // SVG 采用等比居中缩放，图例跟随地图实际左边缘，避免宽卡片下离地图太远
+    // 画布按容器等比缩放，并让 SVG 与所有浮层共用同一块实际绘图区域，
+    // 避免 xMidYMid 留白导致控件浮在地图外、图例压住地图（中国/全球视图一致）
     const drawingScale = Math.min(wrapWidth / WIDTH, height / HEIGHT);
-    const mapLeft = (wrapWidth - WIDTH * drawingScale) / 2;
-    const tooltipLeft = hover ? Math.min(Math.max(hover.x + 14, 8), Math.max(8, wrapWidth - 236)) : 0;
+    const drawingW = WIDTH * drawingScale;
+    const drawingH = HEIGHT * drawingScale;
+    const mapLeft = (wrapWidth - drawingW) / 2;
+    const tooltipLeft = hover ? Math.min(Math.max(hover.x + 14, 8), Math.max(8, drawingW - 236)) : 0;
+    const tooltipTop = hover ? Math.min(Math.max(hover.y - 96, 8), Math.max(8, drawingH - 110)) : 0;
 
     // 全球投影与 z=4 的 Esri 瓦片不对齐，全球视图强制使用轮廓底图
     const tileLayer: TileLayer | null = isGlobal || layer === 'outline' ? null : layer;
@@ -304,7 +315,8 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
     });
 
     return (
-        <div ref={wrapRef} style={{ position: 'relative', width: '100%', height, background: tileLayer ? '#E8EDF2' : '#FCFDFE', overflow: 'hidden' }}>
+        <div ref={wrapRef} style={{ position: 'relative', width: '100%', height: drawingH, background: tileLayer ? '#E8EDF2' : '#FCFDFE', overflow: 'hidden' }}>
+            <div ref={frameRef} style={{ position: 'absolute', left: mapLeft, top: 0, width: drawingW, height: drawingH }}>
             <svg
                 viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
                 width="100%"
@@ -490,7 +502,7 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
             {/* 悬浮信息卡 */}
             {hover && (
                 <div style={{
-                    position: 'absolute', left: tooltipLeft, top: Math.max(8, hover.y - 96),
+                    position: 'absolute', left: tooltipLeft, top: tooltipTop,
                     width: 222, padding: '10px 12px', background: '#FFFFFF',
                     border: '1px solid #E5E7EB', borderRadius: 4, boxShadow: '0 4px 6px -1px rgba(0,0,0,0.08)',
                     pointerEvents: 'none', zIndex: 2,
@@ -512,9 +524,7 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
 
             {/* 图例 */}
             {showLegend && (
-                <div className="geo-map-legend" style={{
-                    position: 'absolute', left: Math.max(12, mapLeft + 12), top: 12,
-                }}>
+                <div className="geo-map-legend" style={{ position: 'absolute', left: 12, top: 12 }}>
                     <div style={{ fontWeight: 700, color: '#111827', marginBottom: 6 }}>风险等级 / 热度</div>
                     {Object.entries(RISK_LABELS).map(([level, label]) => (
                         <div key={level} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 3 }}>
@@ -539,6 +549,7 @@ export function GeoMap({ points, height = 420, onSelect, showLegend = true, acti
                     <div style={{ fontSize: 12, color: '#9CA3AF' }}>事件完成地理标注后将在此展示分布</div>
                 </div>
             )}
+            </div>
         </div>
     );
 }

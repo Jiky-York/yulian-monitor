@@ -195,6 +195,7 @@ def check_once(force: bool = False) -> Dict[str, Any]:
                 "topic": classify_topic(str(topic.get("keyword") or "")),
                 "over_threshold": index >= float(_state["threshold"]),
                 "source": topic.get("source", "http"),
+                "url": str(topic.get("url") or ""),
             })
         hits.sort(key=lambda x: x["traffic_index"], reverse=True)
         _state["hits"] = hits[:50]

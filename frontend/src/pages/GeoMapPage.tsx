@@ -267,13 +267,20 @@ export default function GeoMapPage() {
                                                     {active.location || '位置未标注'} · 热度 {Number(active.heat_score ?? 0).toFixed(1)} · 文章 {active.article_count ?? 0} · 可信度 {Number(active.credibility_score ?? 0).toFixed(1)}
                                                 </div>
                                             </div>
-                                            <button
-                                                className="btn btn-outline btn-sm"
-                                                style={{ flexShrink: 0 }}
-                                                onClick={() => navigate(`/events/${active.id}`)}
-                                            >
-                                                查看事件详情 →
-                                            </button>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                                                {active.source_url && (
+                                                    <a className="geo-source-link" href={active.source_url}
+                                                        target="_blank" rel="noreferrer" title={`查看原文：${active.source_url}`}>
+                                                        查看原文 ↗
+                                                    </a>
+                                                )}
+                                                <button
+                                                    className="btn btn-outline btn-sm"
+                                                    onClick={() => navigate(`/events/${active.id}`)}
+                                                >
+                                                    查看事件详情 →
+                                                </button>
+                                            </div>
                                         </>
                                     ) : (
                                         <span style={{ fontSize: 12, color: '#9CA3AF' }}>点击地图圆点或右侧列表可在地图上定位事件</span>
